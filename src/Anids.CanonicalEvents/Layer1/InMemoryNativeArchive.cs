@@ -111,142 +111,137 @@ using System.Text;
 namespace Anids.CanonicalEvents.Layer1;
 
 /// <summary>
-/// Append-only in-memory Layer 1 archive supporting lossless retention, access control,
-/// hash-chained tamper evidence, retention pruning (prefix only), and historical replay.
+/// Authenticated store entry point for the append-only in-memory Layer 1 archive.
+/// Consumers access archive operations exclusively via scoped sessions opened with a verified <see cref="ArchiveToken"/>.
 /// </summary>
-public sealed class InMemoryNativeArchive : IVerifiedNativeArchive
+public sealed class InMemoryNativeArchive : IArchiveStore
 {
-    private readonly ConcurrentDictionary<string, NativeArchiveEntry> _entries = new();
-    private readonly List<NativeArchiveEntry> _orderedLog = new();
-    private readonly object _lock = new();
-    private readonly RetentionPolicy _retentionPolicy;
-    private readonly IArchiveAccessPolicy _accessPolicy;
-    private long _sequence;
-    private string _headHash = ArchiveChain.Genesis;
-    private ChainPoint? _anchor;
+    private static readonly RoleBasedArchiveAccessPolicy AccessPolicy = new();
+
+    private readonly IArchiveAuthenticator _authenticator;
+    private readonly Engine _engine;
 
     public InMemoryNativeArchive(
-        RetentionPolicy? retentionPolicy = null,
-        IArchiveAccessPolicy? accessPolicy = null)
+        IArchiveAuthenticator authenticator,
+        RetentionPolicy? retentionPolicy = null)
     {
-        _retentionPolicy = retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30));
-        _accessPolicy = accessPolicy ?? new RoleBasedArchiveAccessPolicy();
+        ArgumentNullException.ThrowIfNull(authenticator);
+        _authenticator = authenticator;
+        _engine = new Engine(retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30)));
     }
 
-    public NativeArchiveEntry Append(
-        string rawJson,
-        string sensorId,
-        string sensorEpoch,
-        string sensorProduct,
-        string sensorVersion,
-        string sensorConfigHash,
-        string observationPoint,
-        string? nativeRecordId = null,
-        DateTimeOffset? archiveTimestampUtc = null,
-        string actorRole = "admin")
+    public IVerifiedNativeArchive OpenSession(ArchiveToken token)
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Append);
-        ArgumentException.ThrowIfNullOrWhiteSpace(rawJson);
+        _authenticator.Authenticate(token);
+        return new AuthenticatedArchiveSession(_engine, token, _authenticator, AccessPolicy);
+    }
 
-        var now = (archiveTimestampUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
-        var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(rawJson));
-        var hashString = $"sha256:{Convert.ToHexString(hashBytes).ToLowerInvariant()}";
+    private sealed class Engine(RetentionPolicy retentionPolicy) : IArchiveEngine
+    {
+        private readonly ConcurrentDictionary<string, NativeArchiveEntry> _entries = new();
+        private readonly List<NativeArchiveEntry> _orderedLog = new();
+        private readonly object _lock = new();
+        private long _sequence;
+        private string _headHash = ArchiveChain.Genesis;
+        private ChainPoint? _anchor;
 
-        lock (_lock)
+        public NativeArchiveEntry Append(
+            string rawJson,
+            string sensorId,
+            string sensorEpoch,
+            string sensorProduct,
+            string sensorVersion,
+            string sensorConfigHash,
+            string observationPoint,
+            string? nativeRecordId,
+            DateTimeOffset? archiveTimestampUtc)
         {
-            _sequence++;
-            var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{_sequence:D6}";
-            var entry = new NativeArchiveEntry(
-                RawRecordRef: rawRef,
-                RawRecordHash: hashString,
-                SensorId: sensorId,
-                SensorEpoch: sensorEpoch,
-                SensorProduct: sensorProduct,
-                SensorVersion: sensorVersion,
-                SensorConfigHash: sensorConfigHash,
-                ObservationPoint: observationPoint,
-                NativeRecordId: nativeRecordId,
-                ArchivedAtUtc: now,
-                RawJson: rawJson
-            );
+            ArgumentException.ThrowIfNullOrWhiteSpace(rawJson);
 
-            var sealedEntry = ArchiveChain.Seal(entry, _sequence, _headHash);
-            _headHash = sealedEntry.ChainHash!;
+            var now = (archiveTimestampUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+            var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(rawJson));
+            var hashString = $"sha256:{Convert.ToHexString(hashBytes).ToLowerInvariant()}";
 
-            _entries[rawRef] = sealedEntry;
-            _orderedLog.Add(sealedEntry);
-            return sealedEntry;
+            lock (_lock)
+            {
+                _sequence++;
+                var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{_sequence:D6}";
+                var entry = new NativeArchiveEntry(
+                    RawRecordRef: rawRef,
+                    RawRecordHash: hashString,
+                    SensorId: sensorId,
+                    SensorEpoch: sensorEpoch,
+                    SensorProduct: sensorProduct,
+                    SensorVersion: sensorVersion,
+                    SensorConfigHash: sensorConfigHash,
+                    ObservationPoint: observationPoint,
+                    NativeRecordId: nativeRecordId,
+                    ArchivedAtUtc: now,
+                    RawJson: rawJson
+                );
+
+                var sealedEntry = ArchiveChain.Seal(entry, _sequence, _headHash);
+                _headHash = sealedEntry.ChainHash!;
+
+                _entries[rawRef] = sealedEntry;
+                _orderedLog.Add(sealedEntry);
+                return sealedEntry;
+            }
         }
-    }
 
-    public NativeArchiveEntry? GetByRef(string rawRecordRef, string actorRole = "admin")
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
-        return _entries.TryGetValue(rawRecordRef, out var entry) ? entry : null;
-    }
+        public NativeArchiveEntry? GetByRef(string rawRecordRef) =>
+            _entries.TryGetValue(rawRecordRef, out var entry) ? entry : null;
 
-    public ArchiveReplaySnapshot ReplayVerifiedSnapshot(string actorRole = "admin", ChainPoint? expectedHead = null)
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Replay);
-        lock (_lock)
+        public ArchiveReplaySnapshot ReplayVerifiedSnapshot(ChainPoint? expectedHead)
         {
-            var entries = _orderedLog.ToList();
-            var verification = ArchiveChain.VerifyForReplay(entries, _anchor, expectedHead);
-            return new ArchiveReplaySnapshot(entries, verification);
+            lock (_lock)
+            {
+                var entries = _orderedLog.ToList();
+                var verification = ArchiveChain.VerifyForReplay(entries, _anchor, expectedHead);
+                return new ArchiveReplaySnapshot(entries, verification);
+            }
         }
-    }
 
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin") =>
-        ReplayAll(actorRole, expectedHead: null);
-
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole, ChainPoint? expectedHead)
-    {
-        var snapshot = ReplayVerifiedSnapshot(actorRole, expectedHead);
-        ArchiveChain.ThrowIfStrictReplayInvalid(snapshot);
-        return snapshot.Entries;
-    }
-
-    public int PurgeExpired(DateTimeOffset nowUtc, string actorRole = "admin")
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Purge);
-        lock (_lock)
+        public IReadOnlyList<NativeArchiveEntry> ReplayAll(ChainPoint? expectedHead)
         {
-            var prefix = _orderedLog.TakeWhile(e => _retentionPolicy.IsExpired(e, nowUtc)).ToList();
-            if (prefix.Count == 0)
-                return 0;
-
-            var lastChained = prefix.LastOrDefault(e => e.IsChained);
-            if (lastChained is not null)
-                _anchor = new ChainPoint(lastChained.Sequence, lastChained.ChainHash!);
-
-            foreach (var item in prefix)
-                _entries.TryRemove(item.RawRecordRef, out _);
-            _orderedLog.RemoveRange(0, prefix.Count);
-            return prefix.Count;
+            var snapshot = ReplayVerifiedSnapshot(expectedHead);
+            ArchiveChain.ThrowIfStrictReplayInvalid(snapshot);
+            return snapshot.Entries;
         }
-    }
 
-    public ChainPoint? GetChainHead(string actorRole = "admin")
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
-        lock (_lock)
+        public int PurgeExpired(DateTimeOffset nowUtc)
         {
-            return _headHash == ArchiveChain.Genesis ? null : new ChainPoint(_sequence, _headHash);
-        }
-    }
+            lock (_lock)
+            {
+                var prefix = _orderedLog.TakeWhile(e => retentionPolicy.IsExpired(e, nowUtc)).ToList();
+                if (prefix.Count == 0)
+                    return 0;
 
-    public ChainVerificationResult VerifyChain(string actorRole = "admin", ChainPoint? expectedHead = null)
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
-        lock (_lock)
+                var lastChained = prefix.LastOrDefault(e => e.IsChained);
+                if (lastChained is not null)
+                    _anchor = new ChainPoint(lastChained.Sequence, lastChained.ChainHash!);
+
+                foreach (var item in prefix)
+                    _entries.TryRemove(item.RawRecordRef, out _);
+                _orderedLog.RemoveRange(0, prefix.Count);
+                return prefix.Count;
+            }
+        }
+
+        public ChainPoint? GetChainHead()
         {
-            return ArchiveChain.Verify(_orderedLog.ToList(), _anchor, expectedHead);
+            lock (_lock)
+            {
+                return _headHash == ArchiveChain.Genesis ? null : new ChainPoint(_sequence, _headHash);
+            }
         }
-    }
 
-    private void EnsureAuthorized(string actorRole, ArchiveOperation operation)
-    {
-        if (!_accessPolicy.IsAuthorized(actorRole, operation))
-            throw new UnauthorizedAccessException($"Role '{actorRole}' is not authorized for archive operation '{operation}'.");
+        public ChainVerificationResult VerifyChain(ChainPoint? expectedHead)
+        {
+            lock (_lock)
+            {
+                return ArchiveChain.Verify(_orderedLog.ToList(), _anchor, expectedHead);
+            }
+        }
     }
 }

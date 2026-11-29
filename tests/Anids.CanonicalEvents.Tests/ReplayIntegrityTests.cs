@@ -40,15 +40,21 @@ public sealed class ReplayIntegrityTests
     private static string Sha256(string s) =>
         $"sha256:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant()}";
 
-    private static List<NativeArchiveEntry> GetInMemoryOrderedLog(InMemoryNativeArchive archive) =>
-        (List<NativeArchiveEntry>)typeof(InMemoryNativeArchive)
-            .GetField("_orderedLog", BindingFlags.NonPublic | BindingFlags.Instance)!
+    private static List<NativeArchiveEntry> GetInMemoryOrderedLog(InMemoryNativeArchive archive)
+    {
+        var engine = typeof(InMemoryNativeArchive)
+            .GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(archive)!;
+        return (List<NativeArchiveEntry>)engine.GetType()
+            .GetField("_orderedLog", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(engine)!;
+    }
 
     [Fact]
     public void ArchiveChain_VerifyForReplay_RejectsIncorrectFirstChainedSequence()
     {
-        var baseEntry = AppendStats(new InMemoryNativeArchive(), 1);
+        using var auth = new TestArchiveAuthContext();
+        var baseEntry = AppendStats(auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin), 1);
 
         // 1. No anchor, no legacy prefix, first chained Sequence = 5 -> fail.
         var badStart = ArchiveChain.Seal(baseEntry with { Sequence = 0, PreviousChainHash = null, ChainHash = null }, 5, ArchiveChain.Genesis);
@@ -75,7 +81,8 @@ public sealed class ReplayIntegrityTests
     [Fact]
     public void ArchiveChain_RejectsLegacyEntriesWhenAnchored_AndAcceptsValidAnchoredSequence()
     {
-        var baseEntry = AppendStats(new InMemoryNativeArchive(), 1);
+        using var auth = new TestArchiveAuthContext();
+        var baseEntry = AppendStats(auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin), 1);
         var anchor = new ChainPoint(5, "sha256:anchor5");
         var legacy = baseEntry with { RawRecordRef = "archive://s1/2026/11/24/record-000005", Sequence = 0, PreviousChainHash = null, ChainHash = null };
         var chainedAfterAnchor = ArchiveChain.Seal(
@@ -108,7 +115,8 @@ public sealed class ReplayIntegrityTests
     [Fact]
     public void ArchiveChain_VerifyForReplay_EnforcesExpectedTerminalHead()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var e1 = AppendStats(archive, 1);
         var e2 = AppendStats(archive, 2);
         var e3 = AppendStats(archive, 3);
@@ -145,7 +153,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1, drops: 0);
             AppendStats(archive, 2, drops: 0);
             AppendStats(archive, 3, drops: 0);
@@ -155,7 +164,7 @@ public sealed class ReplayIntegrityTests
             entries[1] = entries[1] with { RawJson = """{"event_type":"stats","timestamp":"2026-11-24T00:00:02Z","packets_dropped":99}""" };
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -176,7 +185,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
             AppendStats(archive, 3);
@@ -185,7 +195,7 @@ public sealed class ReplayIntegrityTests
             entries[1] = entries[1] with { ChainHash = "sha256:tampered-chain" };
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -201,7 +211,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
             AppendStats(archive, 3);
@@ -210,7 +221,7 @@ public sealed class ReplayIntegrityTests
             entries.RemoveAt(1);
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -226,7 +237,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
             AppendStats(archive, 3);
@@ -235,7 +247,7 @@ public sealed class ReplayIntegrityTests
             (entries[1], entries[2]) = (entries[2], entries[1]);
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -251,7 +263,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
             AppendStats(archive, 3);
@@ -262,7 +275,7 @@ public sealed class ReplayIntegrityTests
             Assert.True(entries[1].VerifyIntegrity()); // Content hash matches RawJson, so only chain verification catches it.
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -278,8 +291,9 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var retention = new RetentionPolicy(TimeSpan.FromDays(1));
-            var archive = new AppendOnlyFileNativeArchive(path, retention);
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Admin);
             var old = DateTimeOffset.UtcNow.AddDays(-5);
             AppendStats(archive, 1, archivedAt: old);
             AppendStats(archive, 2, archivedAt: old);
@@ -290,7 +304,7 @@ public sealed class ReplayIntegrityTests
             Assert.True(File.Exists(path + ".anchor"));
             File.Delete(path + ".anchor");
 
-            var reopened = new AppendOnlyFileNativeArchive(path, retention);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -306,7 +320,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             var e2 = AppendStats(archive, 2);
             var e3 = AppendStats(archive, 3);
@@ -317,13 +332,13 @@ public sealed class ReplayIntegrityTests
             var store1 = new IdempotentEventStore();
             var pipeline1 = new CanonicalNormalizationPipeline(archive, store1, [new SensorHealthAdapter()]);
             // Unexpected record 3 exists after expectedHead=head2 -> fail before ingestion.
-            Assert.Throws<ArchiveIntegrityException>(() => pipeline1.ReplayArchive(null, "analyst", head2));
+            Assert.Throws<ArchiveIntegrityException>(() => pipeline1.ReplayArchive(null, head2));
             Assert.Empty(store1.GetAll());
 
             // Exact match succeeds.
             var storeOk = new IdempotentEventStore();
             var pipelineOk = new CanonicalNormalizationPipeline(archive, storeOk, [new SensorHealthAdapter()]);
-            var okEvents = pipelineOk.ReplayArchive(null, "analyst", head3);
+            var okEvents = pipelineOk.ReplayArchive(null, head3);
             Assert.Equal(3, okEvents.Count);
 
             // Truncate record 3 and verify expectedHead=head3 fails before ingestion.
@@ -331,10 +346,10 @@ public sealed class ReplayIntegrityTests
             entries.RemoveAt(2);
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store2 = new IdempotentEventStore();
             var pipeline2 = new CanonicalNormalizationPipeline(reopened, store2, [new SensorHealthAdapter()]);
-            Assert.Throws<ArchiveIntegrityException>(() => pipeline2.ReplayArchive(null, "analyst", head3));
+            Assert.Throws<ArchiveIntegrityException>(() => pipeline2.ReplayArchive(null, head3));
             Assert.Empty(store2.GetAll());
         }
         finally { Cleanup(path); }
@@ -349,7 +364,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
 
@@ -370,7 +386,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var archive = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             AppendStats(archive, 1);
             AppendStats(archive, 2);
 
@@ -378,14 +395,16 @@ public sealed class ReplayIntegrityTests
             entries[0] = entries[0] with { RawJson = """{"event_type":"stats","timestamp":"2026-11-24T00:00:01Z","packets_dropped":77}""" };
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
-            Assert.Throws<ArchiveIntegrityException>(() => reopened.ReplayAll("analyst"));
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
+            Assert.Throws<ArchiveIntegrityException>(() => reopened.ReplayAll());
 
-            var mem = new InMemoryNativeArchive();
-            var m1 = AppendStats(mem, 1);
-            AppendStats(mem, 2);
-            var verified = Assert.IsAssignableFrom<IVerifiedNativeArchive>(mem);
-            Assert.Throws<ArchiveIntegrityException>(() => verified.ReplayAll("analyst", new ChainPoint(1, m1.ChainHash!)));
+            var memStore = TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator);
+            var mWriter = auth.OpenSession(memStore, ArchiveRole.Ingestor);
+            var mReader = auth.OpenSession(memStore, ArchiveRole.Analyst);
+            var m1 = AppendStats(mWriter, 1);
+            AppendStats(mWriter, 2);
+            var verified = Assert.IsAssignableFrom<IVerifiedNativeArchive>(mReader);
+            Assert.Throws<ArchiveIntegrityException>(() => verified.ReplayAll(new ChainPoint(1, m1.ChainHash!)));
         }
         finally { Cleanup(path); }
     }
@@ -393,16 +412,19 @@ public sealed class ReplayIntegrityTests
     [Fact]
     public void InMemoryArchive_RejectsContentAndChainTampering_OnReplayAllAndReplayArchive()
     {
+        using var auth = new TestArchiveAuthContext();
+
         // 1. Content tampering in memory: ReplayAll throws; ReplayArchive quarantines tampered entry.
-        var memContent = new InMemoryNativeArchive();
+        var memContentStore = TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator);
+        var memContent = auth.OpenSession(memContentStore, ArchiveRole.Admin);
         AppendStats(memContent, 1);
         var m2 = AppendStats(memContent, 2);
         AppendStats(memContent, 3);
 
-        var logContent = GetInMemoryOrderedLog(memContent);
+        var logContent = GetInMemoryOrderedLog(memContentStore);
         logContent[1] = m2 with { RawJson = """{"event_type":"stats","timestamp":"2026-11-24T00:00:02Z","packets_dropped":99}""" };
 
-        Assert.Throws<ArchiveIntegrityException>(() => memContent.ReplayAll("analyst"));
+        Assert.Throws<ArchiveIntegrityException>(() => memContent.ReplayAll());
 
         var store1 = new IdempotentEventStore();
         var pipeline1 = new CanonicalNormalizationPipeline(memContent, store1, [new SensorHealthAdapter()]);
@@ -414,15 +436,16 @@ public sealed class ReplayIntegrityTests
         Assert.Equal(m2.RawRecordRef, q.RawRecordRef);
 
         // 2. Chain tampering in memory: ReplayAll and ReplayArchive both throw before any ingestion.
-        var memChain = new InMemoryNativeArchive();
+        var memChainStore = TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator);
+        var memChain = auth.OpenSession(memChainStore, ArchiveRole.Admin);
         AppendStats(memChain, 1);
         var c2 = AppendStats(memChain, 2);
         AppendStats(memChain, 3);
 
-        var logChain = GetInMemoryOrderedLog(memChain);
+        var logChain = GetInMemoryOrderedLog(memChainStore);
         logChain[1] = c2 with { ChainHash = "sha256:tampered-in-memory" };
 
-        Assert.Throws<ArchiveIntegrityException>(() => memChain.ReplayAll("analyst"));
+        Assert.Throws<ArchiveIntegrityException>(() => memChain.ReplayAll());
 
         var store2 = new IdempotentEventStore();
         var pipeline2 = new CanonicalNormalizationPipeline(memChain, store2, [new SensorHealthAdapter()]);
@@ -433,7 +456,8 @@ public sealed class ReplayIntegrityTests
     [Fact]
     public void ReplayArchive_ThrowsNotSupportedException_WhenArchiveDoesNotSupportVerifiedReplay()
     {
-        var mem = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var mem = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var validEntry = AppendStats(mem, 1);
         var unverifiedArchive = new UnverifiedStubArchive([validEntry]);
         var store = new IdempotentEventStore();
@@ -446,7 +470,8 @@ public sealed class ReplayIntegrityTests
     [Fact]
     public void ProcessArchiveEntry_RejectsTamperedEntry_AndTryProcessQuarantinesIt()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var entry = AppendStats(archive, 1);
         var tampered = entry with { RawJson = """{"event_type":"stats","timestamp":"2026-11-24T00:00:01Z","packets_dropped":42}""" };
 
@@ -467,7 +492,8 @@ public sealed class ReplayIntegrityTests
         var path = TempPath();
         try
         {
-            var mem = new InMemoryNativeArchive();
+            using var auth = new TestArchiveAuthContext();
+            var mem = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
             var l1 = AppendStats(mem, 1) with { Sequence = 0, PreviousChainHash = null, ChainHash = null };
             var l2 = AppendStats(mem, 2) with
             {
@@ -478,7 +504,7 @@ public sealed class ReplayIntegrityTests
             };
             Save(path, [l1, l2]);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Analyst);
             var store = new IdempotentEventStore();
             var pipeline = new CanonicalNormalizationPipeline(reopened, store, [new SensorHealthAdapter()]);
 
@@ -495,18 +521,18 @@ public sealed class ReplayIntegrityTests
 
     private sealed class UnverifiedStubArchive(IReadOnlyList<NativeArchiveEntry> entries) : INativeArchive
     {
-        public NativeArchiveEntry Append(string rawJson, string sensorId, string sensorEpoch, string sensorProduct, string sensorVersion, string sensorConfigHash, string observationPoint, string? nativeRecordId = null, DateTimeOffset? archiveTimestampUtc = null, string actorRole = "admin") =>
+        public NativeArchiveEntry Append(string rawJson, string sensorId, string sensorEpoch, string sensorProduct, string sensorVersion, string sensorConfigHash, string observationPoint, string? nativeRecordId = null, DateTimeOffset? archiveTimestampUtc = null) =>
             throw new NotSupportedException();
 
-        public NativeArchiveEntry? GetByRef(string rawRecordRef, string actorRole = "admin") => null;
+        public NativeArchiveEntry? GetByRef(string rawRecordRef) => null;
 
-        public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin") => entries;
+        public IReadOnlyList<NativeArchiveEntry> ReplayAll() => entries;
 
-        public int PurgeExpired(DateTimeOffset nowUtc, string actorRole = "admin") => 0;
+        public int PurgeExpired(DateTimeOffset nowUtc) => 0;
 
-        public ChainPoint? GetChainHead(string actorRole = "admin") => null;
+        public ChainPoint? GetChainHead() => null;
 
-        public ChainVerificationResult VerifyChain(string actorRole = "admin", ChainPoint? expectedHead = null) =>
+        public ChainVerificationResult VerifyChain(ChainPoint? expectedHead = null) =>
             new(true, 0, entries.Count, null, null, null);
     }
 }

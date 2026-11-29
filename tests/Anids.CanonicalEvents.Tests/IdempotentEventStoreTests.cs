@@ -227,7 +227,8 @@ public sealed class IdempotentEventStoreTests
     [Fact]
     public void PipelineReplay_QuarantinesConflictingRecordAndContinuesProcessing()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var adapter = new SuricataEveAlertAdapter();
 
         var entry1 = archive.Append(

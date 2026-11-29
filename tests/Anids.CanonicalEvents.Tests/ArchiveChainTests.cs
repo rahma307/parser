@@ -32,7 +32,8 @@ public sealed class ArchiveChainTests
     [Fact]
     public void IntactChain_Verifies_InMemoryAndFile()
     {
-        var mem = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var mem = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         for (var i = 1; i <= 3; i++) Add(mem, i);
         var memResult = mem.VerifyChain();
         Assert.True(memResult.IsValid);
@@ -42,7 +43,7 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var e1 = Add(file, 1);
             var e2 = Add(file, 2);
             Assert.Equal(ArchiveChain.Genesis, e1.PreviousChainHash);
@@ -58,7 +59,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             for (var i = 1; i <= 3; i++) Add(file, i);
             var entries = Load(path);
 
@@ -87,7 +89,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             for (var i = 1; i <= 4; i++) Add(file, i);
             var entries = Load(path);
             entries.RemoveAt(1);
@@ -106,7 +109,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             for (var i = 1; i <= 4; i++) Add(file, i);
             var entries = Load(path);
             (entries[1], entries[2]) = (entries[2], entries[1]);
@@ -123,7 +127,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             for (var i = 1; i <= 3; i++) Add(file, i);
             var storedHead = file.GetChainHead();
 
@@ -143,8 +148,9 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var retention = new RetentionPolicy(TimeSpan.FromDays(1));
-            var file = new AppendOnlyFileNativeArchive(path, retention);
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Admin);
             var old = DateTimeOffset.UtcNow.AddDays(-5);
             Add(file, 1, old);
             Add(file, 2, old);
@@ -157,7 +163,7 @@ public sealed class ArchiveChainTests
             Assert.Equal(2, afterPurge.ChainedEntries);
 
             Add(file, 5);
-            var reopened = new AppendOnlyFileNativeArchive(path, retention);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Admin);
             var e6 = Add(reopened, 6);
             Assert.Equal(6, e6.Sequence);
             Assert.True(reopened.VerifyChain().IsValid);
@@ -174,10 +180,11 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var legacy = Add(new InMemoryNativeArchive(), 1) with { Sequence = 0, PreviousChainHash = null, ChainHash = null };
+            using var auth = new TestArchiveAuthContext();
+            var legacy = Add(auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin), 1) with { Sequence = 0, PreviousChainHash = null, ChainHash = null };
             Save(path, [legacy]);
 
-            var file = new AppendOnlyFileNativeArchive(path);
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var first = Add(file, 2);
             Add(file, 3);
 
@@ -196,7 +203,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var e1 = Add(file, 1);
             Assert.Equal(1, e1.Sequence);
             Assert.Equal(new ChainPoint(1, e1.ChainHash!), file.GetChainHead());
@@ -232,7 +240,8 @@ public sealed class ArchiveChainTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
 
             using (var exclusiveLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -247,7 +256,7 @@ public sealed class ArchiveChainTests
             Assert.True(resultBeforeReopen.IsValid);
             Assert.Equal(2, resultBeforeReopen.ChainedEntries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var e3 = Add(reopened, 3);
             Assert.Equal(3, e3.Sequence);
             Assert.EndsWith("record-000003", e3.RawRecordRef);
@@ -262,7 +271,8 @@ public sealed class ArchiveChainTests
     [Fact]
     public void ArchiveChain_Verify_RejectsIncorrectFirstChainedSequence()
     {
-        var baseEntry = Add(new InMemoryNativeArchive(), 1);
+        using var auth = new TestArchiveAuthContext();
+        var baseEntry = Add(auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin), 1);
 
         // 1. No anchor, no legacy prefix, first chained Sequence = 5 -> must fail.
         var badStart = ArchiveChain.Seal(baseEntry with { Sequence = 0, PreviousChainHash = null, ChainHash = null }, 5, ArchiveChain.Genesis);

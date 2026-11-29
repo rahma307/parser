@@ -156,13 +156,12 @@ public sealed class CanonicalNormalizationPipeline
     }
 
     /// <summary>Replays the whole archive after preflight verification; content-only failures go to <see cref="Quarantine"/>.</summary>
-    public IReadOnlyList<CanonicalEvent> ReplayArchive(DateTimeOffset? replayIngestTimeUtc = null, string actorRole = "admin") =>
-        ReplayArchive(replayIngestTimeUtc, actorRole, expectedHead: null);
+    public IReadOnlyList<CanonicalEvent> ReplayArchive(DateTimeOffset? replayIngestTimeUtc = null) =>
+        ReplayArchive(replayIngestTimeUtc, expectedHead: null);
 
     /// <summary>Replays the whole archive after verifying chain continuity and optional terminal <paramref name="expectedHead"/>.</summary>
     public IReadOnlyList<CanonicalEvent> ReplayArchive(
         DateTimeOffset? replayIngestTimeUtc,
-        string actorRole,
         ChainPoint? expectedHead)
     {
         if (_archive is not IVerifiedNativeArchive verifiedArchive)
@@ -171,7 +170,7 @@ public sealed class CanonicalNormalizationPipeline
                 $"Archive type '{_archive.GetType().FullName}' does not implement {nameof(IVerifiedNativeArchive)} required for verified replay.");
         }
 
-        var snapshot = verifiedArchive.ReplayVerifiedSnapshot(actorRole, expectedHead);
+        var snapshot = verifiedArchive.ReplayVerifiedSnapshot(expectedHead);
         var verification = snapshot.Verification;
         if (!verification.ChainResult.IsValid)
         {

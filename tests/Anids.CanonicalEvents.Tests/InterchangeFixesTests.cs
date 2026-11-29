@@ -11,7 +11,8 @@ public sealed class InterchangeFixesTests
 {
     private static Anids.CanonicalEvents.Contracts.CanonicalEvent Make(string json)
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var entry = archive.Append(json, "sensor-01", "boot-1", "anids-flow-sensor", "0.1.0", "sha256:abc", "span-a");
         var pipeline = new CanonicalNormalizationPipeline(archive, new IdempotentEventStore(), [new EarlyFlowSnapshotAdapter()]);
         return pipeline.ProcessArchiveEntry(entry).Event;

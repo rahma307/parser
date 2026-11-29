@@ -628,10 +628,16 @@ var inputFiles = args.Length > 0
       )).ToList()
     : CreateSampleSensorFiles(Path.Combine(baseDir, "sample-sensor-logs"));
 
-var archive = new AppendOnlyFileNativeArchive(archivePath, new RetentionPolicy(TimeSpan.FromDays(7)));
+using var tokenIssuer = EcdsaArchiveTokenIssuer.CreateEphemeral();
+using var archiveAuthenticator = new EcdsaArchiveAuthenticator(tokenIssuer.ExportPublicKeySpki());
+
+var archiveStore = new AppendOnlyFileNativeArchive(archivePath, archiveAuthenticator, new RetentionPolicy(TimeSpan.FromDays(7)));
+var ingestorSession = archiveStore.OpenSession(tokenIssuer.Issue("demo-ingestor", ArchiveRole.Ingestor, TimeSpan.FromHours(1)));
+var analystSession = archiveStore.OpenSession(tokenIssuer.Issue("demo-analyst", ArchiveRole.Analyst, TimeSpan.FromHours(1)));
+
 var store = new IdempotentEventStore();
 var pipeline = new CanonicalNormalizationPipeline(
-    archive: archive,
+    archive: analystSession,
     store: store,
     adapters:
     //[
@@ -686,7 +692,7 @@ foreach (var fileInput in inputFiles)
         totalLinesRead++;
         try
         {
-            var entry = archive.Append(
+            var entry = ingestorSession.Append(
                 rawJson: rawLine.Trim(),
                 sensorId: fileInput.SensorId,
                 sensorEpoch: fileInput.SensorEpoch,
@@ -714,14 +720,14 @@ foreach (var fileInput in inputFiles)
     }
 }
 
-var chainResult = archive.VerifyChain();
+var chainResult = analystSession.VerifyChain();
 var allEvents = store.GetAll();
 var coveredEventTypes = allEvents.Select(e => e.EventType).Distinct().ToList();
 var totalDefinedEventTypes = Enum.GetValues<EventType>().Length;
 
 Console.WriteLine($"\nSummary => Lines read: {totalLinesRead} | Blank skipped: {skippedBlankLines} | Unique events: {allEvents.Count} | Duplicates dropped: {store.DuplicateRetriesDropped} | Quarantined: {pipeline.Quarantine.Count} | Append errors: {appendErrors}");
 Console.WriteLine($"EventType Coverage => {coveredEventTypes.Count}/{totalDefinedEventTypes} types ({string.Join(", ", coveredEventTypes)})");
-Console.WriteLine($"Layer 1 NDJSON archive count: {archive.ReplayAll().Count} ({archivePath}) | Chain valid: {chainResult.IsValid} (chained={chainResult.ChainedEntries})");
+Console.WriteLine($"Layer 1 NDJSON archive count: {analystSession.ReplayAll().Count} ({archivePath}) | Chain valid: {chainResult.IsValid} (chained={chainResult.ChainedEntries})");
 
 if (pipeline.Quarantine.Count > 0)
 {

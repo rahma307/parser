@@ -36,14 +36,15 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             var e2 = Add(file, 2);
             var validLength = new FileInfo(path).Length;
 
             File.AppendAllText(path, """{"RawRecordRef":"archive://s1/2026/11/24/record-000003","Sequence":""", Utf8NoBom);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
 
             Assert.Equal(2, reopened.ReplayAll().Count);
             Assert.Equal(new ChainPoint(2, e2.ChainHash!), reopened.GetChainHead());
@@ -61,9 +62,10 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             File.WriteAllText(path, """{"RawRecordRef":"archive://s1/2026/11/24/record-000001","Sequence":""", Utf8NoBom);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
 
             Assert.Empty(reopened.ReplayAll());
             Assert.Null(reopened.GetChainHead());
@@ -86,7 +88,8 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             Add(file, 2);
             Add(file, 3);
@@ -95,7 +98,7 @@ public sealed class ArchiveDurabilityTests
             lines[1] = """{"RawRecordRef":"broken","Sequence":""";
             File.WriteAllLines(path, lines, Utf8NoBom);
 
-            Assert.Throws<JsonException>(() => new AppendOnlyFileNativeArchive(path));
+            Assert.Throws<JsonException>(() => TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator));
         }
         finally { Cleanup(path); }
     }
@@ -106,11 +109,12 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             File.AppendAllText(path, "{bad-json}" + Environment.NewLine, Utf8NoBom);
 
-            Assert.Throws<JsonException>(() => new AppendOnlyFileNativeArchive(path));
+            Assert.Throws<JsonException>(() => TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator));
         }
         finally { Cleanup(path); }
     }
@@ -121,11 +125,12 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             File.AppendAllText(path, """{"Sequence":"not-a-number"}""", Utf8NoBom);
 
-            Assert.Throws<JsonException>(() => new AppendOnlyFileNativeArchive(path));
+            Assert.Throws<JsonException>(() => TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator));
         }
         finally { Cleanup(path); }
     }
@@ -136,7 +141,8 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             Add(file, 2);
 
@@ -144,7 +150,7 @@ public sealed class ArchiveDurabilityTests
             entries[1] = entries[1] with { ChainHash = "sha256:tampered" };
             Save(path, entries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Assert.Equal(2, Load(path).Count);
             Assert.Equal(2, reopened.ReplayVerifiedSnapshot().Entries.Count);
             Assert.Throws<ArchiveIntegrityException>(() => reopened.ReplayAll());
@@ -163,13 +169,14 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             var e2 = Add(file, 2);
 
             File.AppendAllText(path, "{\"RawRecordRef\":\"archive://s1/2026/11/24/record-000003\",\"RawJson\":\"{\\\"", Utf8NoBom);
 
-            var recovered = new AppendOnlyFileNativeArchive(path);
+            var recovered = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var e3 = Add(recovered, 3);
             Assert.Equal(3, e3.Sequence);
             Assert.EndsWith("record-000003", e3.RawRecordRef);
@@ -179,7 +186,7 @@ public sealed class ArchiveDurabilityTests
             Assert.True(v1.IsValid);
             Assert.Equal(3, v1.ChainedEntries);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var e4 = Add(reopened, 4);
             Assert.Equal(4, e4.Sequence);
             Assert.Equal(e3.ChainHash, e4.PreviousChainHash);
@@ -197,8 +204,9 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var retention = new RetentionPolicy(TimeSpan.FromDays(1));
-            var file = new AppendOnlyFileNativeArchive(path, retention);
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Admin);
             var old = DateTimeOffset.UtcNow.AddDays(-5);
             Add(file, 1, old);
             Add(file, 2, old);
@@ -213,7 +221,7 @@ public sealed class ArchiveDurabilityTests
             var e5 = Add(file, 5);
             Assert.Equal(5, e5.Sequence);
 
-            var reopened = new AppendOnlyFileNativeArchive(path, retention);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, retention), ArchiveRole.Admin);
             var e6 = Add(reopened, 6);
             Assert.Equal(6, e6.Sequence);
 
@@ -230,14 +238,15 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             var e2 = Add(file, 2);
 
             var lines = File.ReadAllLines(path, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
             File.WriteAllText(path, string.Join("\n", lines), Utf8NoBom); // No trailing newline after record 2
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Assert.Equal(2, reopened.ReplayAll().Count);
             Assert.Equal(new ChainPoint(2, e2.ChainHash!), reopened.GetChainHead());
 
@@ -249,7 +258,7 @@ public sealed class ArchiveDurabilityTests
             Assert.Equal(3, rawLines.Length);
             Assert.All(rawLines, l => Assert.False(string.IsNullOrWhiteSpace(l)));
 
-            var reopenedAfterAppend = new AppendOnlyFileNativeArchive(path);
+            var reopenedAfterAppend = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var verify = reopenedAfterAppend.VerifyChain();
             Assert.True(verify.IsValid);
             Assert.Equal(3, verify.ChainedEntries);
@@ -263,11 +272,12 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var file = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var file = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Add(file, 1);
             File.AppendAllText(path, "{bad-json}", Utf8NoBom); // Invalid syntax without newline
 
-            Assert.Throws<JsonException>(() => new AppendOnlyFileNativeArchive(path));
+            Assert.Throws<JsonException>(() => TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator));
         }
         finally { Cleanup(path); }
     }
@@ -278,14 +288,15 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var flushCalls = new List<bool>();
             var readerAllowedDuringWrite = false;
             IOException? concurrentWriterError = null;
 
-            var file = new AppendOnlyFileNativeArchive(
+            var file = auth.OpenSession(new AppendOnlyFileNativeArchive(
                 path,
+                auth.Authenticator,
                 retentionPolicy: null,
-                accessPolicy: null,
                 writeStreamFactory: p => new SpyFileStream(
                     p,
                     onFlush: flushToDisk =>
@@ -307,7 +318,7 @@ public sealed class ArchiveDurabilityTests
                         {
                             concurrentWriterError = ex;
                         }
-                    }));
+                    })), ArchiveRole.Admin);
 
             var e1 = Add(file, 1);
             Assert.Equal(1, e1.Sequence);
@@ -326,11 +337,12 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var shouldFailNextWrite = false;
-            var file = new AppendOnlyFileNativeArchive(
+            var file = auth.OpenSession(new AppendOnlyFileNativeArchive(
                 path,
+                auth.Authenticator,
                 retentionPolicy: null,
-                accessPolicy: null,
                 writeStreamFactory: p => new SpyFileStream(
                     p,
                     onWrite: (stream, buffer, offset, count) =>
@@ -343,7 +355,7 @@ public sealed class ArchiveDurabilityTests
                         }
 
                         stream.BaseWrite(buffer, offset, count);
-                    }));
+                    })), ArchiveRole.Admin);
 
             var e1 = Add(file, 1);
             var lenAfterE1 = new FileInfo(path).Length;
@@ -373,11 +385,12 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var failWriteAndRollback = false;
-            var file = new AppendOnlyFileNativeArchive(
+            var file = auth.OpenSession(new AppendOnlyFileNativeArchive(
                 path,
+                auth.Authenticator,
                 retentionPolicy: null,
-                accessPolicy: null,
                 writeStreamFactory: p => new SpyFileStream(
                     p,
                     onWrite: (stream, buffer, offset, count) =>
@@ -397,7 +410,7 @@ public sealed class ArchiveDurabilityTests
                             throw new IOException("Simulated rollback SetLength failure");
 
                         stream.BaseSetLength(length);
-                    }));
+                    })), ArchiveRole.Admin);
 
             var e1 = Add(file, 1);
             failWriteAndRollback = true;
@@ -409,7 +422,7 @@ public sealed class ArchiveDurabilityTests
             Assert.Equal(new ChainPoint(1, e1.ChainHash!), file.GetChainHead());
 
             // Reopening recovers the torn tail and restores append capability.
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             Assert.Single(reopened.ReplayAll());
             var e2 = Add(reopened, 2);
             Assert.Equal(2, e2.Sequence);
@@ -428,18 +441,19 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
+            using var auth = new TestArchiveAuthContext();
             var failDispose = true;
-            var file = new AppendOnlyFileNativeArchive(
+            var file = auth.OpenSession(new AppendOnlyFileNativeArchive(
                 path,
+                auth.Authenticator,
                 retentionPolicy: null,
-                accessPolicy: null,
                 writeStreamFactory: p => new SpyFileStream(
                     p,
                     onDispose: () =>
                     {
                         if (failDispose)
                             throw new IOException("Simulated stream close failure after flush");
-                    }));
+                    })), ArchiveRole.Admin);
 
             Assert.Throws<IOException>(() => Add(file, 1));
             Assert.True(new FileInfo(path).Length > 0);
@@ -450,7 +464,7 @@ public sealed class ArchiveDurabilityTests
             Assert.Throws<InvalidOperationException>(() => Add(file, 2));
 
             // Reopening recovers the persisted first record and continues with sequence 2.
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var existing = Assert.Single(reopened.ReplayAll());
             Assert.Equal(1, existing.Sequence);
 
@@ -481,14 +495,15 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var seed = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var seed = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var entry = Add(seed, 1);
 
             var obj = JsonNode.Parse(JsonSerializer.Serialize(entry))!.AsObject();
             obj.Remove(missingField);
             File.WriteAllText(path, obj.ToJsonString() + Environment.NewLine, Utf8NoBom);
 
-            Assert.Throws<JsonException>(() => new AppendOnlyFileNativeArchive(path));
+            Assert.Throws<JsonException>(() => TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator));
         }
         finally { Cleanup(path); }
     }
@@ -499,7 +514,8 @@ public sealed class ArchiveDurabilityTests
         var path = TempPath();
         try
         {
-            var seed = new AppendOnlyFileNativeArchive(path);
+            using var auth = new TestArchiveAuthContext();
+            var seed = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var entry = Add(seed, 1);
 
             var obj = JsonNode.Parse(JsonSerializer.Serialize(entry))!.AsObject();
@@ -509,7 +525,7 @@ public sealed class ArchiveDurabilityTests
             obj.Remove("ChainHash");
             File.WriteAllText(path, obj.ToJsonString() + Environment.NewLine, Utf8NoBom);
 
-            var reopened = new AppendOnlyFileNativeArchive(path);
+            var reopened = auth.OpenSession(TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator), ArchiveRole.Admin);
             var loaded = Assert.Single(reopened.ReplayAll());
             Assert.Null(loaded.NativeRecordId);
             Assert.Equal(0, loaded.Sequence);

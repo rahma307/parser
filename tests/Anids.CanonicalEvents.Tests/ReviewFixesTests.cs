@@ -16,17 +16,18 @@ public sealed class ReviewFixesTests
         new SensorHealthAdapter(), new EndpointTelemetryAdapter()
     ];
 
-    private static NativeArchiveEntry Flow(InMemoryNativeArchive a, string id, string ip, int port, int seq, long bytes, string time) =>
+    private static NativeArchiveEntry Flow(INativeArchive a, string id, string ip, int port, int seq, long bytes, string time) =>
         a.Append($$"""{"native_flow_id":"{{id}}","event_time":"{{time}}","src_ip":"{{ip}}","src_port":{{port}},"dst_ip":"198.51.100.20","dst_port":443,"ip_protocol":"tcp","packets_seen":5,"l4_payload_bytes_seen":{{bytes}},"snapshot_sequence":{{seq}},"flow_start_time":"{{time}}","last_seen_time":"{{time}}","is_final":false}""",
             "sensor-01", "boot-1", "anids-flow-sensor", "0.1.0", "sha256:abc", "span-a");
 
-    private static CanonicalEvent Normalize(InMemoryNativeArchive a, NativeArchiveEntry e) =>
+    private static CanonicalEvent Normalize(INativeArchive a, NativeArchiveEntry e) =>
         new CanonicalNormalizationPipeline(a, new IdempotentEventStore(), AllAdapters()).ProcessArchiveEntry(e).Event;
 
     [Fact]
     public void Validator_EnforcesSchemaMajorVersion()
     {
-        var a = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var a = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var ev = Normalize(a, Flow(a, "f1", "192.0.2.10", 50001, 1, 100, "2026-11-24T00:00:01Z"));
 
         ContractValidator.Validate(ev with { SchemaVersion = "1.7.3" });
@@ -38,7 +39,8 @@ public sealed class ReviewFixesTests
     [Fact]
     public void Replay_QuarantinesBadTimestampAndContinues()
     {
-        var a = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var a = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         a.Append("""{"event_type":"stats","timestamp":"2026-11-24T00:00:03","packets_dropped":1}""", "s1", "e1", "suricata", "8.0", "h", "p1"); // no offset
         a.Append("""{"event_type":"stats","timestamp":"2026-11-24T00:00:04+0000","packets_dropped":1}""", "s1", "e1", "suricata", "8.0", "h", "p1"); // valid EVE format
         var pipeline = new CanonicalNormalizationPipeline(a, new IdempotentEventStore(), AllAdapters());
@@ -53,7 +55,8 @@ public sealed class ReviewFixesTests
     [Fact]
     public void Engine_FirstEventHasNoBaselineDelta_AndCumulativeSnapshotsAreNotSummed()
     {
-        var a = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var a = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var engine = new StatefulFeatureEngine(TimeSpan.FromMinutes(5));
 
         var ev1 = Normalize(a, Flow(a, "f1", "192.0.2.10", 50001, 1, 1200, "2026-11-24T00:00:01Z"));
@@ -72,7 +75,8 @@ public sealed class ReviewFixesTests
     [Fact]
     public void Engine_EvictsIdleWindowsAndBaselines()
     {
-        var a = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var a = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var engine = new StatefulFeatureEngine(TimeSpan.FromMinutes(1), baselineTtl: TimeSpan.FromMinutes(2));
 
         engine.UpdateAndExtract(Normalize(a, Flow(a, "fA", "192.0.2.11", 50011, 1, 500, "2026-11-24T00:00:00Z")));

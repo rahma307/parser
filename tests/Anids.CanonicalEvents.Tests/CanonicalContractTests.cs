@@ -41,32 +41,40 @@ public sealed class CanonicalContractTests
         var path = Path.Combine(Path.GetTempPath(), $"anids-test-{Guid.NewGuid():N}.ndjson");
         try
         {
-            var archive = new AppendOnlyFileNativeArchive(path, new RetentionPolicy(TimeSpan.FromDays(1)));
-            var oldTime = DateTimeOffset.UtcNow.AddDays(-5);
-            var recentTime = DateTimeOffset.UtcNow;
+            using var auth = new TestArchiveAuthContext();
+            var archiveStore = TestArchiveAuthContext.CreateFileStore(path, auth.Authenticator, new RetentionPolicy(TimeSpan.FromDays(1)));
+            var ingestor = auth.OpenSession(archiveStore, ArchiveRole.Ingestor, "ingestor-1");
+            var analyst = auth.OpenSession(archiveStore, ArchiveRole.Analyst, "analyst-1");
+            var admin = auth.OpenSession(archiveStore, ArchiveRole.Admin, "admin-1");
 
-            var eOld = archive.Append("""{"a":1}""", "s1", "b1", "zeek", "6.0", "sha256:1", "span-a", archiveTimestampUtc: oldTime, actorRole: "ingestor");
-            var eNew = archive.Append("""{"a":2}""", "s1", "b1", "zeek", "6.0", "sha256:1", "span-a", archiveTimestampUtc: recentTime, actorRole: "ingestor");
+            var now = auth.TimeProvider.GetUtcNow();
+            var oldTime = now.AddDays(-5);
+            var recentTime = now;
+
+            var eOld = ingestor.Append("""{"a":1}""", "s1", "b1", "zeek", "6.0", "sha256:1", "span-a", archiveTimestampUtc: oldTime);
+            var eNew = ingestor.Append("""{"a":2}""", "s1", "b1", "zeek", "6.0", "sha256:1", "span-a", archiveTimestampUtc: recentTime);
 
             Assert.True(eOld.VerifyIntegrity());
-            Assert.Throws<UnauthorizedAccessException>(() => archive.PurgeExpired(DateTimeOffset.UtcNow, actorRole: "analyst"));
-            Assert.Equal(2, archive.ReplayAll(actorRole: "analyst").Count);
+            Assert.Throws<UnauthorizedAccessException>(() => analyst.PurgeExpired(now));
+            Assert.Equal(2, analyst.ReplayAll().Count);
 
-            var purged = archive.PurgeExpired(DateTimeOffset.UtcNow, actorRole: "admin");
+            var purged = admin.PurgeExpired(now);
             Assert.Equal(1, purged);
-            Assert.Single(archive.ReplayAll(actorRole: "analyst"));
-            Assert.NotNull(archive.GetByRef(eNew.RawRecordRef, actorRole: "analyst"));
+            Assert.Single(analyst.ReplayAll());
+            Assert.NotNull(analyst.GetByRef(eNew.RawRecordRef));
         }
         finally
         {
-            if (File.Exists(path)) File.Delete(path);
+            foreach (var p in new[] { path, path + ".anchor", path + ".tmp", path + ".anchor.tmp" })
+                if (File.Exists(p)) File.Delete(p);
         }
     }
 
     [Fact]
     public void AllAdapters_NormalizeDistinctEventGrains()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var store = new IdempotentEventStore();
         var pipeline = new CanonicalNormalizationPipeline(archive, store, AllAdapters());
 
@@ -92,7 +100,8 @@ public sealed class CanonicalContractTests
     [Fact]
     public void ReplayAcrossNormalizerRestarts_ProducesSameEventIdAndDeduplicates()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var store = new IdempotentEventStore();
         var entry = archive.Append(
             """{"uid":"C123","ts":1795478401.5,"id.orig_h":"10.0.0.1","id.orig_p":12345,"id.resp_h":"10.0.0.2","id.resp_p":443,"proto":"tcp","orig_bytes":100,"resp_bytes":200,"orig_pkts":2,"resp_pkts":3}""",
@@ -115,7 +124,8 @@ public sealed class CanonicalContractTests
     [Fact]
     public void BoundedLatenessRouter_RoutesTooLateEvents()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var store = new IdempotentEventStore();
         var pipeline = new CanonicalNormalizationPipeline(archive, store, AllAdapters());
         var router = new BoundedLatenessRouter(watermarkLag: TimeSpan.FromSeconds(5), allowedLateness: TimeSpan.FromSeconds(10));
@@ -140,7 +150,8 @@ public sealed class CanonicalContractTests
     [Fact]
     public void StatefulFeatureEngine_AndInterchangeMappers_WorkEndToEnd()
     {
-        var archive = new InMemoryNativeArchive();
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
         var store = new IdempotentEventStore();
         var pipeline = new CanonicalNormalizationPipeline(archive, store, AllAdapters());
         var engine = new StatefulFeatureEngine(TimeSpan.FromMinutes(5));

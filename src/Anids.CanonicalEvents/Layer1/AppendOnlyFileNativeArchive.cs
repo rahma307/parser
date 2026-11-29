@@ -163,70 +163,92 @@ using System.Text.Json;
 namespace Anids.CanonicalEvents.Layer1;
 
 /// <summary>
-/// Persistent NDJSON Layer 1 archive with SHA-256 content hashes, a hash chain across records,
-/// retention pruning of the expired PREFIX (anchored in a sidecar file so the chain stays verifiable),
-/// role-based access control, and full replay. Legacy lines without chain fields are still readable.
+/// Authenticated store entry point for the persistent NDJSON Layer 1 archive.
+/// Consumers access archive operations exclusively via scoped sessions opened with a verified <see cref="ArchiveToken"/>.
 /// </summary>
-public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
+public sealed class AppendOnlyFileNativeArchive : IArchiveStore
 {
-    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    private static readonly RoleBasedArchiveAccessPolicy AccessPolicy = new();
 
-    private readonly string _archiveFilePath;
-    private readonly string _anchorFilePath;
-    private readonly RetentionPolicy _retentionPolicy;
-    private readonly IArchiveAccessPolicy _accessPolicy;
-    private readonly Func<string, FileStream> _writeStreamFactory;
-    private readonly object _fileLock = new();
-    private long _sequence;
-    private long _headSequence;
-    private string _headHash = ArchiveChain.Genesis;
-    private bool _requiresRecovery;
+    private readonly IArchiveAuthenticator _authenticator;
+    private readonly Engine _engine;
 
     public AppendOnlyFileNativeArchive(
         string archiveFilePath,
-        RetentionPolicy? retentionPolicy = null,
-        IArchiveAccessPolicy? accessPolicy = null)
-        : this(archiveFilePath, retentionPolicy, accessPolicy, writeStreamFactory: null)
+        IArchiveAuthenticator authenticator,
+        RetentionPolicy? retentionPolicy = null)
+        : this(archiveFilePath, authenticator, retentionPolicy, writeStreamFactory: null)
     {
     }
 
     internal AppendOnlyFileNativeArchive(
         string archiveFilePath,
+        IArchiveAuthenticator authenticator,
         RetentionPolicy? retentionPolicy,
-        IArchiveAccessPolicy? accessPolicy,
         Func<string, FileStream>? writeStreamFactory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archiveFilePath);
-        _archiveFilePath = archiveFilePath;
-        _anchorFilePath = archiveFilePath + ".anchor";
-        _retentionPolicy = retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30));
-        _accessPolicy = accessPolicy ?? new RoleBasedArchiveAccessPolicy();
-        _writeStreamFactory = writeStreamFactory ?? DefaultOpenWriteStream;
+        ArgumentNullException.ThrowIfNull(authenticator);
 
-        var dir = Path.GetDirectoryName(_archiveFilePath);
-        if (!string.IsNullOrWhiteSpace(dir))
-            Directory.CreateDirectory(dir);
-
-        RecoverState();
+        _authenticator = authenticator;
+        _engine = new Engine(
+            archiveFilePath,
+            retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30)),
+            writeStreamFactory);
     }
 
-    private static FileStream DefaultOpenWriteStream(string path) =>
-        new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
-
-    public NativeArchiveEntry Append(
-        string rawJson,
-        string sensorId,
-        string sensorEpoch,
-        string sensorProduct,
-        string sensorVersion,
-        string sensorConfigHash,
-        string observationPoint,
-        string? nativeRecordId = null,
-        DateTimeOffset? archiveTimestampUtc = null,
-        string actorRole = "admin")
+    public IVerifiedNativeArchive OpenSession(ArchiveToken token)
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Append);
-        ArgumentException.ThrowIfNullOrWhiteSpace(rawJson);
+        _authenticator.Authenticate(token);
+        return new AuthenticatedArchiveSession(_engine, token, _authenticator, AccessPolicy);
+    }
+
+    private sealed class Engine : IArchiveEngine
+    {
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        private readonly string _archiveFilePath;
+        private readonly string _anchorFilePath;
+        private readonly RetentionPolicy _retentionPolicy;
+        private readonly Func<string, FileStream> _writeStreamFactory;
+        private readonly object _fileLock = new();
+        private long _sequence;
+        private long _headSequence;
+        private string _headHash = ArchiveChain.Genesis;
+        private bool _requiresRecovery;
+
+        public Engine(
+            string archiveFilePath,
+            RetentionPolicy retentionPolicy,
+            Func<string, FileStream>? writeStreamFactory)
+        {
+            _archiveFilePath = archiveFilePath;
+            _anchorFilePath = archiveFilePath + ".anchor";
+            _retentionPolicy = retentionPolicy;
+            _writeStreamFactory = writeStreamFactory ?? DefaultOpenWriteStream;
+
+            var dir = Path.GetDirectoryName(_archiveFilePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+                Directory.CreateDirectory(dir);
+
+            RecoverState();
+        }
+
+        private static FileStream DefaultOpenWriteStream(string path) =>
+            new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+
+        public NativeArchiveEntry Append(
+            string rawJson,
+            string sensorId,
+            string sensorEpoch,
+            string sensorProduct,
+            string sensorVersion,
+            string sensorConfigHash,
+            string observationPoint,
+            string? nativeRecordId,
+            DateTimeOffset? archiveTimestampUtc)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(rawJson);
 
         var now = (archiveTimestampUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
         var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(rawJson));
@@ -306,15 +328,11 @@ public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
         }
     }
 
-    public NativeArchiveEntry? GetByRef(string rawRecordRef, string actorRole = "admin")
-    {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
-        return ReadAllInternal().FirstOrDefault(e => string.Equals(e.RawRecordRef, rawRecordRef, StringComparison.Ordinal));
-    }
+    public NativeArchiveEntry? GetByRef(string rawRecordRef) =>
+        ReadAllInternal().FirstOrDefault(e => string.Equals(e.RawRecordRef, rawRecordRef, StringComparison.Ordinal));
 
-    public ArchiveReplaySnapshot ReplayVerifiedSnapshot(string actorRole = "admin", ChainPoint? expectedHead = null)
+    public ArchiveReplaySnapshot ReplayVerifiedSnapshot(ChainPoint? expectedHead)
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Replay);
         lock (_fileLock)
         {
             var (entries, anchor) = ReadSnapshotUnlocked();
@@ -323,19 +341,15 @@ public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
         }
     }
 
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin") =>
-        ReplayAll(actorRole, expectedHead: null);
-
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole, ChainPoint? expectedHead)
+    public IReadOnlyList<NativeArchiveEntry> ReplayAll(ChainPoint? expectedHead)
     {
-        var snapshot = ReplayVerifiedSnapshot(actorRole, expectedHead);
+        var snapshot = ReplayVerifiedSnapshot(expectedHead);
         ArchiveChain.ThrowIfStrictReplayInvalid(snapshot);
         return snapshot.Entries;
     }
 
-    public int PurgeExpired(DateTimeOffset nowUtc, string actorRole = "admin")
+    public int PurgeExpired(DateTimeOffset nowUtc)
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Purge);
         lock (_fileLock)
         {
             if (!File.Exists(_archiveFilePath))
@@ -367,18 +381,16 @@ public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
         }
     }
 
-    public ChainPoint? GetChainHead(string actorRole = "admin")
+    public ChainPoint? GetChainHead()
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
         lock (_fileLock)
         {
             return _headHash == ArchiveChain.Genesis ? null : new ChainPoint(_headSequence, _headHash);
         }
     }
 
-    public ChainVerificationResult VerifyChain(string actorRole = "admin", ChainPoint? expectedHead = null)
+    public ChainVerificationResult VerifyChain(ChainPoint? expectedHead)
     {
-        EnsureAuthorized(actorRole, ArchiveOperation.Read);
         lock (_fileLock)
         {
             try
@@ -611,10 +623,5 @@ public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
         }
         return result;
     }
-
-    private void EnsureAuthorized(string actorRole, ArchiveOperation operation)
-    {
-        if (!_accessPolicy.IsAuthorized(actorRole, operation))
-            throw new UnauthorizedAccessException($"Role '{actorRole}' is not authorized for archive operation '{operation}'.");
     }
 }
