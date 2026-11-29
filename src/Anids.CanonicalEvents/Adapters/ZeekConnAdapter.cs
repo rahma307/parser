@@ -220,7 +220,12 @@ public sealed class ZeekConnAdapter : ISensorAdapter
         var dstPort = JsonHelper.GetOptionalInt(root, "id.resp_p");
         var proto = root.GetProperty("proto").GetString()!.ToLowerInvariant();
 
-        var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "ts");
+        var flowStartTime = JsonHelper.GetRequiredTimestampUtc(root, "ts");
+        var durationSeconds = ReadStrictOptionalNonNegativeDouble(root, "duration");
+        DateTimeOffset? flowEndTime = durationSeconds.HasValue
+            ? SafeAddSeconds(flowStartTime, durationSeconds.Value)
+            : null;
+        var eventTime = flowEndTime ?? flowStartTime;
         var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
 
         var origBytes = JsonHelper.GetOptionalLong(root, "orig_bytes");
@@ -263,7 +268,7 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(uid, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, direction, initiatorKnown, new NetworkAccounting(totalPkts, totalL3Bytes, totalL4Bytes, null)),
-            new FlowSummaryPayload(FlowStage.final, JsonHelper.GetOptionalDouble(root, "duration"), connState, history, true, JsonHelper.GetOptionalString(root, "service")),
+            new FlowSummaryPayload(FlowStage.final, durationSeconds, connState, history, true, JsonHelper.GetOptionalString(root, "service"), flowStartTime, flowEndTime),
             new ObservationQuality(missedBytes > 0, false, missedBytes, null, missingReasons),
             entry.RawRecordRef,
             entry.RawRecordHash
@@ -279,5 +284,25 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             return (Direction.unknown, false);
 
         return (Direction.initiator_to_responder, true);
+    }
+
+    private static double? ReadStrictOptionalNonNegativeDouble(System.Text.Json.JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var el) || el.ValueKind == System.Text.Json.JsonValueKind.Null)
+            return null;
+
+        if (el.ValueKind != System.Text.Json.JsonValueKind.Number || !el.TryGetDouble(out var value) || !double.IsFinite(value) || value < 0)
+            throw new FormatException($"Zeek conn property '{name}' must be a finite non-negative number.");
+
+        return value;
+    }
+
+    private static DateTimeOffset SafeAddSeconds(DateTimeOffset start, double seconds)
+    {
+        var ticks = Math.Round(seconds * TimeSpan.TicksPerSecond);
+        if (!double.IsFinite(ticks) || ticks < 0 || ticks > (DateTimeOffset.MaxValue.UtcTicks - start.UtcTicks))
+            throw new FormatException($"Zeek conn duration '{seconds}' overflows valid timestamp range.");
+
+        return start.AddTicks((long)ticks);
     }
 }

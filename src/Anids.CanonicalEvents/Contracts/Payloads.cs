@@ -32,7 +32,9 @@ public sealed record FlowSummaryPayload(
     string? ConnState,
     string? History,
     bool IsFinal,
-    string? AppProtocol
+    string? AppProtocol,
+    DateTimeOffset? FlowStartTime = null,
+    DateTimeOffset? FlowEndTime = null
 ) : CanonicalPayload;
 
 public sealed record DnsAnswerRecord(

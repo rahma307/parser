@@ -723,9 +723,9 @@ public sealed class DnsTransactionAdapterTests
         var run2First = pipelineRun2.ReplayArchive();
         var run2Second = pipelineRun2.ReplayArchive();
 
-        Assert.Equal("1.1.0", ContractVersions.CanonicalSchemaVersion);
+        Assert.Equal("1.2.0", ContractVersions.CanonicalSchemaVersion);
         Assert.Equal(6, run1Events.Count);
-        Assert.All(run1Events, ev => Assert.Equal("1.1.0", ev.SchemaVersion));
+        Assert.All(run1Events, ev => Assert.Equal("1.2.0", ev.SchemaVersion));
 
         Assert.Equal(
             run1Events.Select(e => e.EventId).ToArray(),
