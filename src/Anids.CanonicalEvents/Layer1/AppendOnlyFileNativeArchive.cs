@@ -167,7 +167,7 @@ namespace Anids.CanonicalEvents.Layer1;
 /// retention pruning of the expired PREFIX (anchored in a sidecar file so the chain stays verifiable),
 /// role-based access control, and full replay. Legacy lines without chain fields are still readable.
 /// </summary>
-public sealed class AppendOnlyFileNativeArchive : INativeArchive
+public sealed class AppendOnlyFileNativeArchive : IVerifiedNativeArchive
 {
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
@@ -312,10 +312,25 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
         return ReadAllInternal().FirstOrDefault(e => string.Equals(e.RawRecordRef, rawRecordRef, StringComparison.Ordinal));
     }
 
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin")
+    public ArchiveReplaySnapshot ReplayVerifiedSnapshot(string actorRole = "admin", ChainPoint? expectedHead = null)
     {
         EnsureAuthorized(actorRole, ArchiveOperation.Replay);
-        return ReadAllInternal();
+        lock (_fileLock)
+        {
+            var (entries, anchor) = ReadSnapshotUnlocked();
+            var verification = ArchiveChain.VerifyForReplay(entries, anchor, expectedHead);
+            return new ArchiveReplaySnapshot(entries, verification);
+        }
+    }
+
+    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin") =>
+        ReplayAll(actorRole, expectedHead: null);
+
+    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole, ChainPoint? expectedHead)
+    {
+        var snapshot = ReplayVerifiedSnapshot(actorRole, expectedHead);
+        ArchiveChain.ThrowIfStrictReplayInvalid(snapshot);
+        return snapshot.Entries;
     }
 
     public int PurgeExpired(DateTimeOffset nowUtc, string actorRole = "admin")
@@ -326,7 +341,7 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
             if (!File.Exists(_archiveFilePath))
                 return 0;
 
-            var all = ReadAllInternal();
+            var all = ReadAllUnlocked();
             var prefix = all.TakeWhile(e => _retentionPolicy.IsExpired(e, nowUtc)).ToList();
             if (prefix.Count == 0)
                 return 0;
@@ -368,7 +383,8 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
         {
             try
             {
-                return ArchiveChain.Verify(ReadAllInternal(), ReadAnchor(), expectedHead);
+                var (entries, anchor) = ReadSnapshotUnlocked();
+                return ArchiveChain.Verify(entries, anchor, expectedHead);
             }
             catch (JsonException ex)
             {
@@ -384,7 +400,7 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
             var entries = RecoverEntriesAndRepairTail();
             var anchor = ReadAnchor();
 
-            _sequence = Math.Max(ResolveHighestSequence(entries), anchor?.Sequence ?? 0);
+            _sequence = Math.Max(ArchiveChain.ResolveSequenceCeiling(entries), anchor?.Sequence ?? 0);
 
             var lastChained = entries.LastOrDefault(e => e.IsChained);
             if (lastChained is not null)
@@ -544,40 +560,56 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
     {
         if (!File.Exists(_anchorFilePath))
             return null;
-        return JsonSerializer.Deserialize<ChainPoint>(File.ReadAllText(_anchorFilePath, Encoding.UTF8));
+
+        using var stream = new FileStream(_anchorFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var anchor = JsonSerializer.Deserialize<ChainPoint>(reader.ReadToEnd());
+        if (anchor is null || anchor.Sequence <= 0 || string.IsNullOrWhiteSpace(anchor.ChainHash))
+            throw new JsonException("Archive anchor file is invalid.");
+
+        return anchor;
     }
 
     private IReadOnlyList<NativeArchiveEntry> ReadAllInternal()
     {
         lock (_fileLock)
         {
-            if (!File.Exists(_archiveFilePath))
-                return Array.Empty<NativeArchiveEntry>();
-
-            var result = new List<NativeArchiveEntry>();
-            using var stream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            while (reader.ReadLine() is { } line)
-            {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
-                if (entry is not null)
-                    result.Add(entry);
-            }
-            return result;
+            return ReadAllUnlocked();
         }
     }
 
-    private static long ResolveHighestSequence(IReadOnlyList<NativeArchiveEntry> entries)
+    private IReadOnlyList<NativeArchiveEntry> ReadAllUnlocked()
     {
-        long maxSeq = 0;
-        foreach (var entry in entries)
+        if (!File.Exists(_archiveFilePath))
+            return Array.Empty<NativeArchiveEntry>();
+
+        using var stream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return ReadEntriesFromStream(stream);
+    }
+
+    private (IReadOnlyList<NativeArchiveEntry> Entries, ChainPoint? Anchor) ReadSnapshotUnlocked()
+    {
+        if (!File.Exists(_archiveFilePath))
+            return (Array.Empty<NativeArchiveEntry>(), ReadAnchor());
+
+        using var stream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var entries = ReadEntriesFromStream(stream);
+        var anchor = ReadAnchor();
+        return (entries, anchor);
+    }
+
+    private static List<NativeArchiveEntry> ReadEntriesFromStream(Stream stream)
+    {
+        var result = new List<NativeArchiveEntry>();
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        while (reader.ReadLine() is { } line)
         {
-            var idx = entry.RawRecordRef.LastIndexOf("record-", StringComparison.Ordinal);
-            if (idx >= 0 && long.TryParse(entry.RawRecordRef[(idx + "record-".Length)..], out var parsed) && parsed > maxSeq)
-                maxSeq = parsed;
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
+            ValidateRequiredEntryFields(entry);
+            result.Add(entry!);
         }
-        return Math.Max(maxSeq, entries.Count);
+        return result;
     }
 
     private void EnsureAuthorized(string actorRole, ArchiveOperation operation)

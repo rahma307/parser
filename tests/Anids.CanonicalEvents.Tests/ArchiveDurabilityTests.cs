@@ -145,7 +145,9 @@ public sealed class ArchiveDurabilityTests
             Save(path, entries);
 
             var reopened = new AppendOnlyFileNativeArchive(path);
-            Assert.Equal(2, reopened.ReplayAll().Count);
+            Assert.Equal(2, Load(path).Count);
+            Assert.Equal(2, reopened.ReplayVerifiedSnapshot().Entries.Count);
+            Assert.Throws<ArchiveIntegrityException>(() => reopened.ReplayAll());
 
             var verify = reopened.VerifyChain();
             Assert.False(verify.IsValid);

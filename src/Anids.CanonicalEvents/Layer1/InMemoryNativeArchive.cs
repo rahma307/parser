@@ -114,7 +114,7 @@ namespace Anids.CanonicalEvents.Layer1;
 /// Append-only in-memory Layer 1 archive supporting lossless retention, access control,
 /// hash-chained tamper evidence, retention pruning (prefix only), and historical replay.
 /// </summary>
-public sealed class InMemoryNativeArchive : INativeArchive
+public sealed class InMemoryNativeArchive : IVerifiedNativeArchive
 {
     private readonly ConcurrentDictionary<string, NativeArchiveEntry> _entries = new();
     private readonly List<NativeArchiveEntry> _orderedLog = new();
@@ -185,13 +185,25 @@ public sealed class InMemoryNativeArchive : INativeArchive
         return _entries.TryGetValue(rawRecordRef, out var entry) ? entry : null;
     }
 
-    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin")
+    public ArchiveReplaySnapshot ReplayVerifiedSnapshot(string actorRole = "admin", ChainPoint? expectedHead = null)
     {
         EnsureAuthorized(actorRole, ArchiveOperation.Replay);
         lock (_lock)
         {
-            return _orderedLog.ToList();
+            var entries = _orderedLog.ToList();
+            var verification = ArchiveChain.VerifyForReplay(entries, _anchor, expectedHead);
+            return new ArchiveReplaySnapshot(entries, verification);
         }
+    }
+
+    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole = "admin") =>
+        ReplayAll(actorRole, expectedHead: null);
+
+    public IReadOnlyList<NativeArchiveEntry> ReplayAll(string actorRole, ChainPoint? expectedHead)
+    {
+        var snapshot = ReplayVerifiedSnapshot(actorRole, expectedHead);
+        ArchiveChain.ThrowIfStrictReplayInvalid(snapshot);
+        return snapshot.Entries;
     }
 
     public int PurgeExpired(DateTimeOffset nowUtc, string actorRole = "admin")

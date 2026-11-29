@@ -258,4 +258,29 @@ public sealed class ArchiveChainTests
         }
         finally { Cleanup(path); }
     }
+
+    [Fact]
+    public void ArchiveChain_Verify_RejectsIncorrectFirstChainedSequence()
+    {
+        var baseEntry = Add(new InMemoryNativeArchive(), 1);
+
+        // 1. No anchor, no legacy prefix, first chained Sequence = 5 -> must fail.
+        var badStart = ArchiveChain.Seal(baseEntry with { Sequence = 0, PreviousChainHash = null, ChainHash = null }, 5, ArchiveChain.Genesis);
+        var r1 = ArchiveChain.Verify([badStart]);
+        Assert.False(r1.IsValid);
+
+        // 2. Legacy prefix of 1 entry (record-000001), followed by chained Sequence = 2 -> must pass.
+        var legacy = baseEntry with { Sequence = 0, PreviousChainHash = null, ChainHash = null };
+        var validAfterLegacy = ArchiveChain.Seal(baseEntry with { RawRecordRef = "archive://s1/2026/11/24/record-000002", Sequence = 0, PreviousChainHash = null, ChainHash = null }, 2, ArchiveChain.Genesis);
+        var r2 = ArchiveChain.Verify([legacy, validAfterLegacy]);
+        Assert.True(r2.IsValid);
+        Assert.Equal(1, r2.LegacyEntries);
+        Assert.Equal(1, r2.ChainedEntries);
+
+        // 3. Anchor at Sequence = 5, followed by chained Sequence = 7 -> must fail.
+        var anchor = new ChainPoint(5, "sha256:anchor5");
+        var badAfterAnchor = ArchiveChain.Seal(baseEntry with { Sequence = 0, PreviousChainHash = null, ChainHash = null }, 7, anchor.ChainHash);
+        var r3 = ArchiveChain.Verify([badAfterAnchor], anchor: anchor);
+        Assert.False(r3.IsValid);
+    }
 }
