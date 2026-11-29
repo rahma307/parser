@@ -10,19 +10,20 @@ namespace Anids.CanonicalEvents.Tests;
 public sealed class IdempotentEventStoreTests
 {
     private static CanonicalEvent MakeEvent(
-        string eventId,
+        string sourceRecordKey,
         string? rawRecordHash,
-        string rawRecordRef = "archive://sensor-01/2026/11/24/record-000001",
-        string sourceRecordId = "src-rec-1")
+        string rawRecordRef = "archive://sensor-01/2026/11/24/record-000001")
     {
         var t = DateTimeOffset.Parse("2026-11-24T00:42:10Z");
+        var source = new SourceProvenance("sensor-01", "boot-1", "suricata", "8.0.0", "sha256:cfg", "span-a");
+        var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordKey, EventType.sensor_health);
         return new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.sensor_health,
             eventId,
-            new EventIdentity("anids-normalizer-01", "epoch-1", sourceRecordId),
-            new SourceProvenance("sensor-01", "boot-1", "suricata", "8.0.0", "sha256:cfg", "span-a"),
+            new EventIdentity("anids-normalizer-01", "epoch-1", sourceRecordKey),
+            source,
             new EventTimestamps(t, t, t),
             new CorrelationMetadata(null, null, 0, "span-a"),
             new NetworkContext("none", null, null, null, null, Direction.unknown, false, new NetworkAccounting(null, null, null, null)),
@@ -78,7 +79,7 @@ public sealed class IdempotentEventStoreTests
         store.Ingest(recordA);
         var ex = Assert.Throws<EventConflictException>(() => store.Ingest(recordB));
 
-        Assert.Equal("123", ex.EventId);
+        Assert.Equal(recordA.EventId, ex.EventId);
         Assert.Equal("sha256:abc", ex.ExistingRawRecordHash);
         Assert.Equal("sha256:xyz", ex.IncomingRawRecordHash);
         Assert.Equal("archive://sensor-01/2026/11/24/record-000001", ex.ExistingRawRecordRef);
