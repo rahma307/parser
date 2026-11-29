@@ -189,4 +189,73 @@ public sealed class ArchiveChainTests
         }
         finally { Cleanup(path); }
     }
+
+    [Fact]
+    public void FailedAppend_DoesNotAdvanceSequence_AndSubsequentAppendPreservesValidChain()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            var e1 = Add(file, 1);
+            Assert.Equal(1, e1.Sequence);
+            Assert.Equal(new ChainPoint(1, e1.ChainHash!), file.GetChainHead());
+
+            using (var exclusiveLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => Add(file, 2));
+                Assert.Equal(new ChainPoint(1, e1.ChainHash!), file.GetChainHead());
+            }
+
+            var beforeRetry = file.VerifyChain();
+            Assert.True(beforeRetry.IsValid);
+            Assert.Equal(1, beforeRetry.ChainedEntries);
+            Assert.Equal(new ChainPoint(1, e1.ChainHash!), beforeRetry.Head);
+
+            var e2 = Add(file, 2);
+            Assert.Equal(2, e2.Sequence);
+            Assert.EndsWith("record-000002", e2.RawRecordRef);
+            Assert.Equal(e1.ChainHash, e2.PreviousChainHash);
+            Assert.Equal(new ChainPoint(2, e2.ChainHash!), file.GetChainHead());
+
+            var afterRetry = file.VerifyChain();
+            Assert.True(afterRetry.IsValid);
+            Assert.Equal(2, afterRetry.ChainedEntries);
+            Assert.Equal(new ChainPoint(2, e2.ChainHash!), afterRetry.Head);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void FailedAppend_FollowedByReopen_ContinuesWithSequentialIds()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            Add(file, 1);
+
+            using (var exclusiveLock = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => Add(file, 2));
+            }
+
+            var e2 = Add(file, 2);
+            Assert.Equal(2, e2.Sequence);
+
+            var resultBeforeReopen = file.VerifyChain();
+            Assert.True(resultBeforeReopen.IsValid);
+            Assert.Equal(2, resultBeforeReopen.ChainedEntries);
+
+            var reopened = new AppendOnlyFileNativeArchive(path);
+            var e3 = Add(reopened, 3);
+            Assert.Equal(3, e3.Sequence);
+            Assert.EndsWith("record-000003", e3.RawRecordRef);
+
+            var result = reopened.VerifyChain();
+            Assert.True(result.IsValid);
+            Assert.Equal(3, result.ChainedEntries);
+        }
+        finally { Cleanup(path); }
+    }
 }

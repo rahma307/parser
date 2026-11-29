@@ -217,8 +217,8 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
 
         lock (_fileLock)
         {
-            _sequence++;
-            var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{_sequence:D6}";
+            var nextSequence = _sequence + 1;
+            var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{nextSequence:D6}";
             var entry = new NativeArchiveEntry(
                 RawRecordRef: rawRef,
                 RawRecordHash: hashString,
@@ -233,12 +233,13 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
                 RawJson: rawJson
             );
 
-            var sealedEntry = ArchiveChain.Seal(entry, _sequence, _headHash);
+            var sealedEntry = ArchiveChain.Seal(entry, nextSequence, _headHash);
             var line = JsonSerializer.Serialize(sealedEntry);
             File.AppendAllText(_archiveFilePath, line + Environment.NewLine, Encoding.UTF8);
 
+            _sequence = nextSequence;
             _headHash = sealedEntry.ChainHash!;
-            _headSequence = _sequence;
+            _headSequence = nextSequence;
             return sealedEntry;
         }
     }
