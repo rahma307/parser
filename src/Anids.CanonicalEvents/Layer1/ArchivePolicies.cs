@@ -115,6 +115,9 @@ public interface INativeArchive
 
     IReadOnlyList<NativeArchiveEntry> ReplayAll();
 
+    /// <summary>Streams archive records lazily without buffering the entire archive in memory.</summary>
+    IEnumerable<NativeArchiveEntry> StreamAll() => ReplayAll();
+
     /// <summary>Removes the contiguous prefix of expired records (the chain is anchored so it stays verifiable).</summary>
     int PurgeExpired(DateTimeOffset nowUtc);
 
@@ -166,6 +169,8 @@ internal interface IArchiveEngine
     NativeArchiveEntry? GetByRef(string rawRecordRef);
 
     IReadOnlyList<NativeArchiveEntry> ReplayAll(ChainPoint? expectedHead);
+
+    IEnumerable<NativeArchiveEntry> StreamAll();
 
     ArchiveReplaySnapshot ReplayVerifiedSnapshot(ChainPoint? expectedHead);
 
@@ -235,6 +240,12 @@ internal sealed class AuthenticatedArchiveSession : IVerifiedNativeArchive
     {
         EnsureAuthorized(ArchiveOperation.Replay);
         return _engine.ReplayAll(expectedHead);
+    }
+
+    public IEnumerable<NativeArchiveEntry> StreamAll()
+    {
+        EnsureAuthorized(ArchiveOperation.Replay);
+        return _engine.StreamAll();
     }
 
     public ArchiveReplaySnapshot ReplayVerifiedSnapshot(ChainPoint? expectedHead = null)

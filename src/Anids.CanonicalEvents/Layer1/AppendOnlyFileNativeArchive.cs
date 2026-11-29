@@ -206,12 +206,15 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
     private sealed class Engine : IArchiveEngine
     {
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        private sealed record PurgeJournal(ChainPoint NewAnchor);
 
         private readonly string _archiveFilePath;
         private readonly string _anchorFilePath;
+        private readonly string _purgeJournalPath;
         private readonly RetentionPolicy _retentionPolicy;
         private readonly Func<string, FileStream> _writeStreamFactory;
         private readonly object _fileLock = new();
+        private readonly Dictionary<string, (long Offset, int Length)> _refIndex = new(StringComparer.Ordinal);
         private long _sequence;
         private long _headSequence;
         private string _headHash = ArchiveChain.Genesis;
@@ -224,6 +227,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         {
             _archiveFilePath = archiveFilePath;
             _anchorFilePath = archiveFilePath + ".anchor";
+            _purgeJournalPath = archiveFilePath + ".purge-journal";
             _retentionPolicy = retentionPolicy;
             _writeStreamFactory = writeStreamFactory ?? DefaultOpenWriteStream;
 
@@ -279,6 +283,8 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             var line = JsonSerializer.Serialize(sealedEntry);
 
             var persistedToDisk = false;
+            long recordOffset;
+            int recordLength;
             try
             {
                 using var stream = _writeStreamFactory(_archiveFilePath);
@@ -289,6 +295,10 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                     stream.Seek(-1, SeekOrigin.End);
                     needsLeadingNewline = stream.ReadByte() != '\n';
                 }
+
+                var leadingNewlineBytes = needsLeadingNewline ? Utf8NoBom.GetByteCount(Environment.NewLine) : 0;
+                recordOffset = preWriteLength + leadingNewlineBytes;
+                recordLength = Utf8NoBom.GetByteCount(line);
 
                 var textToWrite = (needsLeadingNewline ? Environment.NewLine : string.Empty) + line + Environment.NewLine;
                 var payloadBytes = Utf8NoBom.GetBytes(textToWrite);
@@ -324,12 +334,68 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             _sequence = nextSequence;
             _headHash = sealedEntry.ChainHash!;
             _headSequence = nextSequence;
+            _refIndex[rawRef] = (recordOffset, recordLength);
             return sealedEntry;
         }
     }
 
-    public NativeArchiveEntry? GetByRef(string rawRecordRef) =>
-        ReadAllInternal().FirstOrDefault(e => string.Equals(e.RawRecordRef, rawRecordRef, StringComparison.Ordinal));
+    public NativeArchiveEntry? GetByRef(string rawRecordRef)
+    {
+        if (string.IsNullOrWhiteSpace(rawRecordRef))
+            return null;
+
+        lock (_fileLock)
+        {
+            if (!_refIndex.TryGetValue(rawRecordRef, out var loc) || !File.Exists(_archiveFilePath))
+                return null;
+
+            using var stream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (loc.Offset < 0 || loc.Length <= 0 || loc.Offset + loc.Length > stream.Length)
+                return null;
+
+            stream.Seek(loc.Offset, SeekOrigin.Begin);
+            var buffer = new byte[loc.Length];
+            stream.ReadExactly(buffer);
+
+            var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(TrimAsciiWhitespace(buffer));
+            ValidateRequiredEntryFields(entry);
+            return string.Equals(entry!.RawRecordRef, rawRecordRef, StringComparison.Ordinal) ? entry : null;
+        }
+    }
+
+    public IEnumerable<NativeArchiveEntry> StreamAll()
+    {
+        long snapshotLength;
+        lock (_fileLock)
+        {
+            if (!File.Exists(_archiveFilePath))
+                return Array.Empty<NativeArchiveEntry>();
+
+            snapshotLength = new FileInfo(_archiveFilePath).Length;
+        }
+
+        return StreamUpToLength(snapshotLength);
+    }
+
+    private IEnumerable<NativeArchiveEntry> StreamUpToLength(long snapshotLength)
+    {
+        if (snapshotLength <= 0)
+            yield break;
+
+        using var fileStream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var bounded = new BoundedReadStream(fileStream, snapshotLength);
+        using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: false);
+
+        while (reader.ReadLine() is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+
+            var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
+            ValidateRequiredEntryFields(entry);
+            yield return entry!;
+        }
+    }
 
     public ArchiveReplaySnapshot ReplayVerifiedSnapshot(ChainPoint? expectedHead)
     {
@@ -368,14 +434,40 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
 
             var tempData = _archiveFilePath + ".tmp";
             var tempAnchor = _anchorFilePath + ".tmp";
-            File.WriteAllLines(tempData, kept.Select(e => JsonSerializer.Serialize(e)), Encoding.UTF8);
-            if (newAnchor is not null)
-                File.WriteAllText(tempAnchor, JsonSerializer.Serialize(newAnchor), Encoding.UTF8);
+            var rebuiltIndex = new Dictionary<string, (long Offset, int Length)>(kept.Count, StringComparer.Ordinal);
+            var newlineBytes = Utf8NoBom.GetBytes(Environment.NewLine);
 
-            // Small non-atomic window between the two moves; verification would report a broken link if a crash lands here.
+            using (var dataStream = new FileStream(tempData, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                long offset = 0;
+                foreach (var entry in kept)
+                {
+                    var lineBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(entry));
+                    dataStream.Write(lineBytes, 0, lineBytes.Length);
+                    dataStream.Write(newlineBytes, 0, newlineBytes.Length);
+                    rebuiltIndex[entry.RawRecordRef] = (offset, lineBytes.Length);
+                    offset += lineBytes.Length + newlineBytes.Length;
+                }
+                dataStream.Flush(flushToDisk: true);
+            }
+
+            if (newAnchor is not null)
+            {
+                WriteDurableText(tempAnchor, JsonSerializer.Serialize(newAnchor));
+                // Persist purge intent BEFORE swapping the data file so RecoverState can complete or roll back on crash.
+                WriteDurableText(_purgeJournalPath, JsonSerializer.Serialize(new PurgeJournal(newAnchor)));
+            }
+
             File.Move(tempData, _archiveFilePath, overwrite: true);
             if (newAnchor is not null)
+            {
                 File.Move(tempAnchor, _anchorFilePath, overwrite: true);
+                DeleteIfExists(_purgeJournalPath);
+            }
+
+            _refIndex.Clear();
+            foreach (var kvp in rebuiltIndex)
+                _refIndex[kvp.Key] = kvp.Value;
 
             return prefix.Count;
         }
@@ -410,6 +502,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         lock (_fileLock)
         {
             var entries = RecoverEntriesAndRepairTail();
+            RecoverInterruptedPurge(entries);
             var anchor = ReadAnchor();
 
             _sequence = Math.Max(ArchiveChain.ResolveSequenceCeiling(entries), anchor?.Sequence ?? 0);
@@ -426,6 +519,55 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                 _headSequence = anchor.Sequence;
             }
         }
+    }
+
+    private void RecoverInterruptedPurge(IReadOnlyList<NativeArchiveEntry> entries)
+    {
+        if (!File.Exists(_purgeJournalPath))
+            return;
+
+        PurgeJournal? journal = null;
+        try
+        {
+            var json = File.ReadAllText(_purgeJournalPath, Encoding.UTF8);
+            journal = JsonSerializer.Deserialize<PurgeJournal>(json);
+        }
+        catch (JsonException)
+        {
+            journal = null;
+        }
+
+        var tempData = _archiveFilePath + ".tmp";
+        var tempAnchor = _anchorFilePath + ".tmp";
+
+        if (journal?.NewAnchor is { Sequence: > 0 } newAnchor && !string.IsNullOrWhiteSpace(newAnchor.ChainHash))
+        {
+            var firstChained = entries.FirstOrDefault(e => e.IsChained);
+            var dataWasSwapped = firstChained is null || firstChained.Sequence == newAnchor.Sequence + 1;
+            if (dataWasSwapped)
+            {
+                WriteDurableText(tempAnchor, JsonSerializer.Serialize(newAnchor));
+                File.Move(tempAnchor, _anchorFilePath, overwrite: true);
+            }
+        }
+
+        DeleteIfExists(tempData);
+        DeleteIfExists(tempAnchor);
+        DeleteIfExists(_purgeJournalPath);
+    }
+
+    private static void WriteDurableText(string path, string content)
+    {
+        var bytes = Utf8NoBom.GetBytes(content);
+        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static void DeleteIfExists(string path)
+    {
+        if (File.Exists(path))
+            File.Delete(path);
     }
 
     private IReadOnlyList<NativeArchiveEntry> RecoverEntriesAndRepairTail()
@@ -476,6 +618,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                 ValidateRequiredEntryFields(entry);
 
                 entries.Add(entry!);
+                _refIndex[entry!.RawRecordRef] = (seg.Start, seg.End - seg.Start);
                 lastValidEndOffset = seg.End;
 
                 if (isLast && !seg.HasNewline)
@@ -622,6 +765,53 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             result.Add(entry!);
         }
         return result;
+    }
+
+    private sealed class BoundedReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _maxBytes;
+        private long _remaining;
+
+        public BoundedReadStream(Stream inner, long maxBytes)
+        {
+            _inner = inner;
+            _maxBytes = maxBytes;
+            _remaining = maxBytes;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _maxBytes;
+        public override long Position
+        {
+            get => _maxBytes - _remaining;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_remaining <= 0)
+                return 0;
+
+            var toRead = (int)Math.Min(count, _remaining);
+            var read = _inner.Read(buffer, offset, toRead);
+            _remaining -= read;
+            return read;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
     }
 }

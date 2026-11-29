@@ -209,6 +209,14 @@ public sealed class InMemoryNativeArchive : IArchiveStore
             return snapshot.Entries;
         }
 
+        public IEnumerable<NativeArchiveEntry> StreamAll()
+        {
+            lock (_lock)
+            {
+                return _orderedLog.ToList();
+            }
+        }
+
         public int PurgeExpired(DateTimeOffset nowUtc)
         {
             lock (_lock)
