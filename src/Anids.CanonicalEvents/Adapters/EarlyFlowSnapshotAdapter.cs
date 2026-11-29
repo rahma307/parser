@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Correlation;
 using Anids.CanonicalEvents.Layer1;
@@ -9,6 +10,9 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
     public bool CanHandle(NativeArchiveEntry entry) =>
         string.Equals(entry.SensorProduct, "anids-flow-sensor", StringComparison.OrdinalIgnoreCase);
 
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement parsedRoot) =>
+        CanHandle(entry);
+
     public CanonicalEvent Normalize(
         NativeArchiveEntry entry,
         string producerId,
@@ -17,7 +21,17 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
 
         var nativeFlowId = root.GetProperty("native_flow_id").GetString()!;
         var seq = root.GetProperty("snapshot_sequence").GetInt32();

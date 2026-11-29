@@ -16,7 +16,18 @@ public sealed class SensorHealthAdapter : ISensorAdapter
             return false;
 
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement root)
+    {
+        var isSuricata = string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase);
+        var isZeek = string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase);
+        var isShipper = string.Equals(entry.SensorProduct, "anids-shipper", StringComparison.OrdinalIgnoreCase);
+
+        if (!isSuricata && !isZeek && !isShipper)
+            return false;
+
         if (root.ValueKind != JsonValueKind.Object)
             return false;
 
@@ -43,7 +54,17 @@ public sealed class SensorHealthAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
         if (root.ValueKind != JsonValueKind.Object)
             throw new FormatException("Sensor health payload must be a JSON object.");
 

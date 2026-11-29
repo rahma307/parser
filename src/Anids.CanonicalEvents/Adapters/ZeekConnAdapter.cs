@@ -184,7 +184,14 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             return false;
 
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, System.Text.Json.JsonElement root)
+    {
+        if (!string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         var logType = JsonHelper.GetOptionalString(root, "_log_type");
         if (logType is not null)
             return string.Equals(logType, "conn", StringComparison.OrdinalIgnoreCase);
@@ -211,7 +218,17 @@ public sealed class ZeekConnAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        System.Text.Json.JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
 
         var uid = root.GetProperty("uid").GetString()!;
         var srcIp = root.GetProperty("id.orig_h").GetString();

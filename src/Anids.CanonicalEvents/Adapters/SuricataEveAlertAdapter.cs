@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Correlation;
 using Anids.CanonicalEvents.Layer1;
@@ -11,7 +12,13 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
         if (!string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
             return false;
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement root)
+    {
+        if (!string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
+            return false;
         var evType = JsonHelper.GetOptionalString(root, "event_type");
         return (evType is null && root.TryGetProperty("alert", out _)) ||
                string.Equals(evType, "alert", StringComparison.OrdinalIgnoreCase);
@@ -25,7 +32,17 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
 
         var flowId = root.TryGetProperty("flow_id", out var fid) ? fid.ToString() : null;
         var alertEl = root.GetProperty("alert");

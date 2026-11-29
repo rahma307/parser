@@ -19,7 +19,14 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
         if (!string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
             return false;
         using var doc = entry.ParsePayload();
-        return string.Equals(JsonHelper.GetOptionalString(doc.RootElement, "event_type"), "flow", StringComparison.OrdinalIgnoreCase);
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement root)
+    {
+        if (!string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return string.Equals(JsonHelper.GetOptionalString(root, "event_type"), "flow", StringComparison.OrdinalIgnoreCase);
     }
 
     public CanonicalEvent Normalize(
@@ -30,7 +37,17 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
 
         var flowId = root.TryGetProperty("flow_id", out var fid) ? fid.ToString() : null;
         var srcIp = root.GetProperty("src_ip").GetString();

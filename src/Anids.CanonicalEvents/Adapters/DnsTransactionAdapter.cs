@@ -113,8 +113,16 @@ public sealed class DnsTransactionAdapter : ISensorAdapter
 {
     public bool CanHandle(NativeArchiveEntry entry)
     {
+        if (!string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement root)
+    {
         if (string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase))
         {
             var lt = JsonHelper.GetOptionalString(root, "_log_type");
@@ -138,7 +146,17 @@ public sealed class DnsTransactionAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
         var isZeek = string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase);
 
         string? srcIp, dstIp, proto, nativeFlowId, qName, qType, rcode;

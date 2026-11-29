@@ -122,11 +122,14 @@ public sealed class CanonicalNormalizationPipeline
                 entry.RawRecordRef);
         }
 
-        var adapter = _adapters.FirstOrDefault(a => a.CanHandle(entry))
+        using var doc = entry.ParsePayload();
+        var root = doc.RootElement;
+
+        var adapter = _adapters.FirstOrDefault(a => a.CanHandle(entry, root))
             ?? throw new NotSupportedException($"No adapter registered for sensor product '{entry.SensorProduct}'.");
 
         var canonical = adapter.Normalize(
-            entry, _producerId, _producerEpoch, _communityIdSeed, ingestTimeUtc ?? DateTimeOffset.UtcNow);
+            entry, root, _producerId, _producerEpoch, _communityIdSeed, ingestTimeUtc ?? DateTimeOffset.UtcNow);
 
         _validateEvent?.Invoke(canonical);
 
@@ -144,16 +147,22 @@ public sealed class CanonicalNormalizationPipeline
             result = ProcessArchiveEntry(entry, ingestTimeUtc);
             return true;
         }
-        catch (Exception ex) when (ex is FormatException or KeyNotFoundException or InvalidOperationException
-                                       or JsonException or NotSupportedException or ArgumentException
-                                       or OverflowException or ContractValidationException or EventConflictException
-                                       or ArchiveIntegrityException)
+        catch (Exception ex) when (!IsFatalException(ex))
         {
             QuarantineRecord(entry, ex.GetType().Name, ex.Message);
             result = default;
             return false;
         }
     }
+
+    private static bool IsFatalException(Exception ex) =>
+        ex is OutOfMemoryException
+            or StackOverflowException
+            or ThreadAbortException
+            or AccessViolationException
+            or AppDomainUnloadedException
+            or BadImageFormatException
+            or CannotUnloadAppDomainException;
 
     /// <summary>Replays the whole archive after preflight verification; content-only failures go to <see cref="Quarantine"/>.</summary>
     public IReadOnlyList<CanonicalEvent> ReplayArchive(DateTimeOffset? replayIngestTimeUtc = null) =>

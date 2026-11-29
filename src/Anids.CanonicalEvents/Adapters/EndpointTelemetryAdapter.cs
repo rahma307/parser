@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Correlation;
 using Anids.CanonicalEvents.Layer1;
@@ -9,6 +10,9 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
     public bool CanHandle(NativeArchiveEntry entry) =>
         string.Equals(entry.SensorProduct, "endpoint-agent", StringComparison.OrdinalIgnoreCase);
 
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement parsedRoot) =>
+        CanHandle(entry);
+
     public CanonicalEvent Normalize(
         NativeArchiveEntry entry,
         string producerId,
@@ -17,7 +21,17 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
 
         var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
         var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();

@@ -107,6 +107,7 @@
 //    }
 //}
 
+using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Correlation;
 using Anids.CanonicalEvents.Layer1;
@@ -117,8 +118,16 @@ public sealed class TlsObservationAdapter : ISensorAdapter
 {
     public bool CanHandle(NativeArchiveEntry entry)
     {
+        if (!string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return CanHandle(entry, doc.RootElement);
+    }
+
+    public bool CanHandle(NativeArchiveEntry entry, JsonElement root)
+    {
         if (string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase))
         {
             var lt = JsonHelper.GetOptionalString(root, "_log_type");
@@ -148,7 +157,17 @@ public sealed class TlsObservationAdapter : ISensorAdapter
         DateTimeOffset ingestTimeUtc)
     {
         using var doc = entry.ParsePayload();
-        var root = doc.RootElement;
+        return Normalize(entry, doc.RootElement, producerId, producerEpoch, communityIdSeed, ingestTimeUtc);
+    }
+
+    public CanonicalEvent Normalize(
+        NativeArchiveEntry entry,
+        JsonElement root,
+        string producerId,
+        string producerEpoch,
+        ushort communityIdSeed,
+        DateTimeOffset ingestTimeUtc)
+    {
         var isZeek = string.Equals(entry.SensorProduct, "zeek", StringComparison.OrdinalIgnoreCase);
 
         string? srcIp, dstIp, proto, nativeFlowId, version, sni, alpn, ja4, cipher;
