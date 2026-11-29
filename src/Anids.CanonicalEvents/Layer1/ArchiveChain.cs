@@ -23,16 +23,287 @@ public sealed record ReplayVerificationResult(
     ChainVerificationResult ChainResult,
     IReadOnlySet<int> CorruptedContentIndices);
 
+/// <summary>Provides cryptographic key material for keyed archive chain signing and verification (supports key rotation).</summary>
+public interface IArchiveChainKeyProvider
+{
+    string ActiveKeyId { get; }
+
+    bool TryGetKey(string keyId, out ReadOnlyMemory<byte> key);
+}
+
+/// <summary>Computes and verifies chain link integrity tags over canonical archive record payloads.</summary>
+public interface IArchiveChainSigner
+{
+    string AlgorithmId { get; }
+
+    string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload);
+
+    bool VerifyLinkTag(ReadOnlySpan<byte> canonicalPayload, string tag);
+}
+
+/// <summary>Unkeyed SHA-256 chain signer (default backward-compatible mode).</summary>
+public sealed class Sha256ArchiveChainSigner : IArchiveChainSigner
+{
+    private const string Prefix = "sha256:";
+
+    public static Sha256ArchiveChainSigner Instance { get; } = new();
+
+    private Sha256ArchiveChainSigner() { }
+
+    public string AlgorithmId => "sha256";
+
+    public string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(canonicalPayload, hash);
+        return $"{Prefix}{Convert.ToHexString(hash).ToLowerInvariant()}";
+    }
+
+    public bool VerifyLinkTag(ReadOnlySpan<byte> canonicalPayload, string tag)
+    {
+        if (string.IsNullOrEmpty(tag) || !tag.StartsWith(Prefix, StringComparison.Ordinal))
+            return false;
+
+        var hex = tag.AsSpan(Prefix.Length);
+        if (!ArchiveChainKeyValidation.IsLowerHex(hex, SHA256.HashSizeInBytes * 2))
+            return false;
+
+        Span<byte> expected = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(canonicalPayload, expected);
+        var actual = Convert.FromHexString(hex);
+        return CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+}
+
 /// <summary>
-/// Hash chain over Layer 1 records. chain_hash(n) = SHA-256(chain_hash(n-1) || sequence || ref || content hash || provenance || archived time).
-/// Detects modification, deletion, insertion and reordering. Truncating the TAIL is only detectable
-/// when the verifier holds the latest head (<see cref="ChainPoint"/>) from somewhere the attacker cannot write.
+/// Keyed HMAC-SHA256 chain signer supporting key rotation via key IDs (<c>hmac-sha256:&lt;keyId&gt;:&lt;hex&gt;</c>).
+/// Rejects unkeyed <c>sha256:</c> tags to prevent algorithm downgrade attacks and verifies in constant time.
+/// </summary>
+public sealed class HmacSha256ArchiveChainSigner : IArchiveChainSigner
+{
+    private const string Prefix = "hmac-sha256:";
+    private readonly IArchiveChainKeyProvider _keyProvider;
+
+    public HmacSha256ArchiveChainSigner(IArchiveChainKeyProvider keyProvider)
+    {
+        ArgumentNullException.ThrowIfNull(keyProvider);
+        ArchiveChainKeyValidation.ValidateKeyId(keyProvider.ActiveKeyId, nameof(keyProvider));
+        if (!keyProvider.TryGetKey(keyProvider.ActiveKeyId, out var activeKey) ||
+            activeKey.Length < ArchiveChainKeyValidation.MinimumKeyBytes)
+        {
+            throw new ArgumentException(
+                $"Active archive chain key '{keyProvider.ActiveKeyId}' must exist and be at least {ArchiveChainKeyValidation.MinimumKeyBytes} bytes.",
+                nameof(keyProvider));
+        }
+
+        _keyProvider = keyProvider;
+    }
+
+    public string AlgorithmId => "hmac-sha256";
+
+    public string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload)
+    {
+        var keyId = _keyProvider.ActiveKeyId;
+        ArchiveChainKeyValidation.ValidateKeyId(keyId, nameof(_keyProvider));
+        if (!_keyProvider.TryGetKey(keyId, out var key) || key.Length < ArchiveChainKeyValidation.MinimumKeyBytes)
+            throw new InvalidOperationException($"Active archive chain key '{keyId}' is unavailable or shorter than {ArchiveChainKeyValidation.MinimumKeyBytes} bytes.");
+
+        Span<byte> mac = stackalloc byte[HMACSHA256.HashSizeInBytes];
+        HMACSHA256.HashData(key.Span, canonicalPayload, mac);
+        return $"{Prefix}{keyId}:{Convert.ToHexString(mac).ToLowerInvariant()}";
+    }
+
+    public bool VerifyLinkTag(ReadOnlySpan<byte> canonicalPayload, string tag)
+    {
+        if (string.IsNullOrEmpty(tag) || !tag.StartsWith(Prefix, StringComparison.Ordinal))
+            return false;
+
+        var remainder = tag.AsSpan(Prefix.Length);
+        var separator = remainder.IndexOf(':');
+        if (separator <= 0 || separator >= remainder.Length - 1)
+            return false;
+
+        var keyId = remainder[..separator].ToString();
+        var hex = remainder[(separator + 1)..];
+        if (!ArchiveChainKeyValidation.IsLowerHex(hex, HMACSHA256.HashSizeInBytes * 2))
+            return false;
+
+        if (!_keyProvider.TryGetKey(keyId, out var key) || key.Length < ArchiveChainKeyValidation.MinimumKeyBytes)
+            return false;
+
+        Span<byte> expected = stackalloc byte[HMACSHA256.HashSizeInBytes];
+        HMACSHA256.HashData(key.Span, canonicalPayload, expected);
+        var actual = Convert.FromHexString(hex);
+        return CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+}
+
+/// <summary>
+/// In-memory key ring for <see cref="HmacSha256ArchiveChainSigner"/> supporting key rotation and explicit zeroization on dispose.
+/// </summary>
+public sealed class InMemoryArchiveChainKeyProvider : IArchiveChainKeyProvider, IDisposable
+{
+    private readonly Dictionary<string, byte[]> _keys;
+    private readonly string _activeKeyId;
+    private bool _disposed;
+
+    public InMemoryArchiveChainKeyProvider(string activeKeyId, IReadOnlyDictionary<string, byte[]> keys)
+    {
+        ArchiveChainKeyValidation.ValidateKeyId(activeKeyId, nameof(activeKeyId));
+        ArgumentNullException.ThrowIfNull(keys);
+        if (keys.Count == 0)
+            throw new ArgumentException("At least one archive chain key must be provided.", nameof(keys));
+
+        var cloned = new Dictionary<string, byte[]>(keys.Count, StringComparer.Ordinal);
+        foreach (var (id, rawKey) in keys)
+        {
+            ArchiveChainKeyValidation.ValidateKeyId(id, nameof(keys));
+            if (rawKey is null || rawKey.Length < ArchiveChainKeyValidation.MinimumKeyBytes)
+            {
+                throw new ArgumentException(
+                    $"Archive chain key '{id}' must be at least {ArchiveChainKeyValidation.MinimumKeyBytes} bytes.",
+                    nameof(keys));
+            }
+
+            var copy = new byte[rawKey.Length];
+            Buffer.BlockCopy(rawKey, 0, copy, 0, rawKey.Length);
+            cloned[id] = copy;
+        }
+
+        if (!cloned.ContainsKey(activeKeyId))
+            throw new ArgumentException($"Active key id '{activeKeyId}' was not found in the supplied key set.", nameof(activeKeyId));
+
+        _keys = cloned;
+        _activeKeyId = activeKeyId;
+    }
+
+    public InMemoryArchiveChainKeyProvider(string keyId, ReadOnlySpan<byte> key)
+        : this(keyId, new Dictionary<string, byte[]>(StringComparer.Ordinal) { [keyId] = key.ToArray() })
+    {
+    }
+
+    public string ActiveKeyId
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _activeKeyId;
+        }
+    }
+
+    public bool TryGetKey(string keyId, out ReadOnlyMemory<byte> key)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_keys.TryGetValue(keyId, out var raw))
+        {
+            key = raw;
+            return true;
+        }
+
+        key = ReadOnlyMemory<byte>.Empty;
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        foreach (var raw in _keys.Values)
+            CryptographicOperations.ZeroMemory(raw);
+        _keys.Clear();
+    }
+}
+
+/// <summary>
+/// Loads a Base64-encoded HMAC-SHA256 key (&gt;= 256 bits) from an external environment variable outside the archive path.
+/// </summary>
+public sealed class EnvironmentVariableArchiveChainKeyProvider : IArchiveChainKeyProvider, IDisposable
+{
+    private readonly InMemoryArchiveChainKeyProvider _inner;
+
+    public EnvironmentVariableArchiveChainKeyProvider(
+        string keyId,
+        string environmentVariableName,
+        Func<string, string?>? getEnvironmentVariable = null)
+    {
+        ArchiveChainKeyValidation.ValidateKeyId(keyId, nameof(keyId));
+        ArgumentException.ThrowIfNullOrWhiteSpace(environmentVariableName);
+
+        var getter = getEnvironmentVariable ?? Environment.GetEnvironmentVariable;
+        var base64 = getter(environmentVariableName);
+        if (string.IsNullOrWhiteSpace(base64))
+            throw new InvalidOperationException($"Archive chain key environment variable '{environmentVariableName}' is not set.");
+
+        byte[] keyBytes;
+        try
+        {
+            keyBytes = Convert.FromBase64String(base64.Trim());
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException($"Archive chain key environment variable '{environmentVariableName}' is not valid Base64.", ex);
+        }
+
+        try
+        {
+            if (keyBytes.Length < ArchiveChainKeyValidation.MinimumKeyBytes)
+            {
+                throw new InvalidOperationException(
+                    $"Archive chain key in '{environmentVariableName}' must be at least {ArchiveChainKeyValidation.MinimumKeyBytes} bytes.");
+            }
+
+            _inner = new InMemoryArchiveChainKeyProvider(keyId, keyBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
+    public string ActiveKeyId => _inner.ActiveKeyId;
+
+    public bool TryGetKey(string keyId, out ReadOnlyMemory<byte> key) => _inner.TryGetKey(keyId, out key);
+
+    public void Dispose() => _inner.Dispose();
+}
+
+internal static class ArchiveChainKeyValidation
+{
+    public const int MinimumKeyBytes = 32;
+
+    public static void ValidateKeyId(string keyId, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(keyId) || keyId.Contains(':') || keyId.Any(char.IsWhiteSpace))
+            throw new ArgumentException("Archive chain key id must be non-empty and must not contain ':' or whitespace.", paramName);
+    }
+
+    public static bool IsLowerHex(ReadOnlySpan<char> value, int expectedLength)
+    {
+        if (value.Length != expectedLength)
+            return false;
+
+        foreach (var c in value)
+        {
+            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f')))
+                return false;
+        }
+
+        return true;
+    }
+}
+
+/// <summary>
+/// Hash chain over Layer 1 records. chain_hash(n) = Tag(chain_hash(n-1) || sequence || ref || content hash || provenance || archived time).
+/// Supports unkeyed SHA-256 (default) or keyed HMAC-SHA256 via <see cref="IArchiveChainSigner"/> so an attacker with write access
+/// to the archive file cannot forge or recompute chain links without the external signing key.
 /// </summary>
 public static class ArchiveChain
 {
     public const string Genesis = "genesis";
 
-    public static string ComputeHash(NativeArchiveEntry e, string previous)
+    public static byte[] BuildCanonicalPayloadBytes(NativeArchiveEntry e, string previous)
     {
         var fields = new[]
         {
@@ -54,24 +325,35 @@ public static class ArchiveChain
         foreach (var f in fields)
             sb.Append(f.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(f).Append('|'); // length-prefixed: no ambiguity
 
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
-        return $"sha256:{Convert.ToHexString(hash).ToLowerInvariant()}";
+        return Encoding.UTF8.GetBytes(sb.ToString());
     }
 
-    public static NativeArchiveEntry Seal(NativeArchiveEntry entry, long sequence, string previousChainHash)
+    public static string ComputeHash(NativeArchiveEntry e, string previous, IArchiveChainSigner? signer = null)
+    {
+        var effectiveSigner = signer ?? Sha256ArchiveChainSigner.Instance;
+        return effectiveSigner.ComputeLinkTag(BuildCanonicalPayloadBytes(e, previous));
+    }
+
+    public static NativeArchiveEntry Seal(
+        NativeArchiveEntry entry,
+        long sequence,
+        string previousChainHash,
+        IArchiveChainSigner? signer = null)
     {
         var linked = entry with { Sequence = sequence, PreviousChainHash = previousChainHash };
-        return linked with { ChainHash = ComputeHash(linked, previousChainHash) };
+        return linked with { ChainHash = ComputeHash(linked, previousChainHash, signer) };
     }
 
     public static ChainVerificationResult Verify(
         IReadOnlyList<NativeArchiveEntry> entries,
         ChainPoint? anchor = null,
-        ChainPoint? expectedHead = null) =>
+        ChainPoint? expectedHead = null,
+        IArchiveChainSigner? signer = null) =>
         VerifyCore(
             entries,
             anchor,
             expectedHead,
+            signer ?? Sha256ArchiveChainSigner.Instance,
             stopOnContentMismatch: true,
             requireTerminalExpectedHead: false).ChainResult;
 
@@ -82,11 +364,13 @@ public static class ArchiveChain
     public static ReplayVerificationResult VerifyForReplay(
         IReadOnlyList<NativeArchiveEntry> entries,
         ChainPoint? anchor = null,
-        ChainPoint? expectedHead = null) =>
+        ChainPoint? expectedHead = null,
+        IArchiveChainSigner? signer = null) =>
         VerifyCore(
             entries,
             anchor,
             expectedHead,
+            signer ?? Sha256ArchiveChainSigner.Instance,
             stopOnContentMismatch: false,
             requireTerminalExpectedHead: true);
 
@@ -125,6 +409,7 @@ public static class ArchiveChain
         IReadOnlyList<NativeArchiveEntry> entries,
         ChainPoint? anchor,
         ChainPoint? expectedHead,
+        IArchiveChainSigner signer,
         bool stopOnContentMismatch,
         bool requireTerminalExpectedHead)
     {
@@ -173,7 +458,7 @@ public static class ArchiveChain
             if (!string.Equals(e.PreviousChainHash, expectedPrev, StringComparison.Ordinal))
                 return Fail(e.RawRecordRef, "chain link broken: record was deleted, inserted or reordered");
 
-            if (!string.Equals(e.ChainHash, ComputeHash(e, e.PreviousChainHash ?? string.Empty), StringComparison.Ordinal))
+            if (e.ChainHash is null || !signer.VerifyLinkTag(BuildCanonicalPayloadBytes(e, e.PreviousChainHash ?? string.Empty), e.ChainHash))
                 return Fail(e.RawRecordRef, "chain hash mismatch: record fields were modified");
 
             chained.Add(e);

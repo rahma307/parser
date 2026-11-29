@@ -176,8 +176,9 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
     public AppendOnlyFileNativeArchive(
         string archiveFilePath,
         IArchiveAuthenticator authenticator,
-        RetentionPolicy? retentionPolicy = null)
-        : this(archiveFilePath, authenticator, retentionPolicy, writeStreamFactory: null)
+        RetentionPolicy? retentionPolicy = null,
+        IArchiveChainSigner? chainSigner = null)
+        : this(archiveFilePath, authenticator, retentionPolicy, writeStreamFactory: null, chainSigner: chainSigner)
     {
     }
 
@@ -185,7 +186,8 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         string archiveFilePath,
         IArchiveAuthenticator authenticator,
         RetentionPolicy? retentionPolicy,
-        Func<string, FileStream>? writeStreamFactory)
+        Func<string, FileStream>? writeStreamFactory,
+        IArchiveChainSigner? chainSigner = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archiveFilePath);
         ArgumentNullException.ThrowIfNull(authenticator);
@@ -194,7 +196,8 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         _engine = new Engine(
             archiveFilePath,
             retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30)),
-            writeStreamFactory);
+            writeStreamFactory,
+            chainSigner ?? Sha256ArchiveChainSigner.Instance);
     }
 
     public IVerifiedNativeArchive OpenSession(ArchiveToken token)
@@ -213,6 +216,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         private readonly string _purgeJournalPath;
         private readonly RetentionPolicy _retentionPolicy;
         private readonly Func<string, FileStream> _writeStreamFactory;
+        private readonly IArchiveChainSigner _chainSigner;
         private readonly object _fileLock = new();
         private readonly Dictionary<string, (long Offset, int Length)> _refIndex = new(StringComparer.Ordinal);
         private long _sequence;
@@ -223,13 +227,15 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         public Engine(
             string archiveFilePath,
             RetentionPolicy retentionPolicy,
-            Func<string, FileStream>? writeStreamFactory)
+            Func<string, FileStream>? writeStreamFactory,
+            IArchiveChainSigner chainSigner)
         {
             _archiveFilePath = archiveFilePath;
             _anchorFilePath = archiveFilePath + ".anchor";
             _purgeJournalPath = archiveFilePath + ".purge-journal";
             _retentionPolicy = retentionPolicy;
             _writeStreamFactory = writeStreamFactory ?? DefaultOpenWriteStream;
+            _chainSigner = chainSigner;
 
             var dir = Path.GetDirectoryName(_archiveFilePath);
             if (!string.IsNullOrWhiteSpace(dir))
@@ -279,7 +285,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                 RawJson: rawJson
             );
 
-            var sealedEntry = ArchiveChain.Seal(entry, nextSequence, _headHash);
+            var sealedEntry = ArchiveChain.Seal(entry, nextSequence, _headHash, _chainSigner);
             var line = JsonSerializer.Serialize(sealedEntry);
 
             var persistedToDisk = false;
@@ -402,7 +408,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         lock (_fileLock)
         {
             var (entries, anchor) = ReadSnapshotUnlocked();
-            var verification = ArchiveChain.VerifyForReplay(entries, anchor, expectedHead);
+            var verification = ArchiveChain.VerifyForReplay(entries, anchor, expectedHead, _chainSigner);
             return new ArchiveReplaySnapshot(entries, verification);
         }
     }
@@ -488,7 +494,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             try
             {
                 var (entries, anchor) = ReadSnapshotUnlocked();
-                return ArchiveChain.Verify(entries, anchor, expectedHead);
+                return ArchiveChain.Verify(entries, anchor, expectedHead, _chainSigner);
             }
             catch (JsonException ex)
             {

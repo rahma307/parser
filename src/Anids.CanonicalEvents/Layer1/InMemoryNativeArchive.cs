@@ -123,11 +123,14 @@ public sealed class InMemoryNativeArchive : IArchiveStore
 
     public InMemoryNativeArchive(
         IArchiveAuthenticator authenticator,
-        RetentionPolicy? retentionPolicy = null)
+        RetentionPolicy? retentionPolicy = null,
+        IArchiveChainSigner? chainSigner = null)
     {
         ArgumentNullException.ThrowIfNull(authenticator);
         _authenticator = authenticator;
-        _engine = new Engine(retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30)));
+        _engine = new Engine(
+            retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30)),
+            chainSigner ?? Sha256ArchiveChainSigner.Instance);
     }
 
     public IVerifiedNativeArchive OpenSession(ArchiveToken token)
@@ -136,7 +139,7 @@ public sealed class InMemoryNativeArchive : IArchiveStore
         return new AuthenticatedArchiveSession(_engine, token, _authenticator, AccessPolicy);
     }
 
-    private sealed class Engine(RetentionPolicy retentionPolicy) : IArchiveEngine
+    private sealed class Engine(RetentionPolicy retentionPolicy, IArchiveChainSigner chainSigner) : IArchiveEngine
     {
         private readonly ConcurrentDictionary<string, NativeArchiveEntry> _entries = new();
         private readonly List<NativeArchiveEntry> _orderedLog = new();
@@ -180,7 +183,7 @@ public sealed class InMemoryNativeArchive : IArchiveStore
                     RawJson: rawJson
                 );
 
-                var sealedEntry = ArchiveChain.Seal(entry, _sequence, _headHash);
+                var sealedEntry = ArchiveChain.Seal(entry, _sequence, _headHash, chainSigner);
                 _headHash = sealedEntry.ChainHash!;
 
                 _entries[rawRef] = sealedEntry;
@@ -197,7 +200,7 @@ public sealed class InMemoryNativeArchive : IArchiveStore
             lock (_lock)
             {
                 var entries = _orderedLog.ToList();
-                var verification = ArchiveChain.VerifyForReplay(entries, _anchor, expectedHead);
+                var verification = ArchiveChain.VerifyForReplay(entries, _anchor, expectedHead, chainSigner);
                 return new ArchiveReplaySnapshot(entries, verification);
             }
         }
@@ -248,7 +251,7 @@ public sealed class InMemoryNativeArchive : IArchiveStore
         {
             lock (_lock)
             {
-                return ArchiveChain.Verify(_orderedLog.ToList(), _anchor, expectedHead);
+                return ArchiveChain.Verify(_orderedLog.ToList(), _anchor, expectedHead, chainSigner);
             }
         }
     }
