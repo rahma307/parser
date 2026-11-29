@@ -35,12 +35,20 @@ public sealed record FlowSummaryPayload(
     string? AppProtocol
 ) : CanonicalPayload;
 
+public sealed record DnsAnswerRecord(
+    string? RecordName,
+    string? RecordType,
+    long? Ttl,
+    string Data
+);
+
 public sealed record DnsTransactionPayload(
     string? QueryName,
     string? QueryType,
     string? ResponseCode,
     IReadOnlyList<string> Answers,
-    int? TransactionId
+    int? TransactionId,
+    IReadOnlyList<DnsAnswerRecord>? AnswerDetails = null
 ) : CanonicalPayload;
 
 public sealed record TlsObservationPayload(

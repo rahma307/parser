@@ -7,7 +7,7 @@ namespace Anids.CanonicalEvents.Contracts;
 public static class ContractVersions
 {
     public const string CanonicalSchemaName = "anids.canonical_event";
-    public const string CanonicalSchemaVersion = "1.0.0";
+    public const string CanonicalSchemaVersion = "1.1.0";
     public const string FeatureSchemaVersion = "1.0.0";
     public const string FeatureCodeVersion = "0.2.0";
     public const string OcsfVersion = "1.10.0";
