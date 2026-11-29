@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 
@@ -6,13 +7,25 @@ namespace Anids.CanonicalEvents.Correlation;
 
 public static class CommunityIdCalculator
 {
+    private const byte ProtoIcmp = 1;
+    private const byte ProtoTcp = 6;
+    private const byte ProtoUdp = 17;
+    private const byte ProtoIcmpv6 = 58;
+    private const byte ProtoSctp = 132;
+
     private static readonly Dictionary<string, byte> ProtocolNumbers = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["icmp"] = 1,
-        ["tcp"] = 6,
-        ["udp"] = 17,
-        ["icmpv6"] = 58,
-        ["sctp"] = 132
+        ["icmp"] = ProtoIcmp,
+        ["tcp"] = ProtoTcp,
+        ["udp"] = ProtoUdp,
+        ["gre"] = 47,
+        ["esp"] = 50,
+        ["ah"] = 51,
+        ["icmpv6"] = ProtoIcmpv6,
+        ["ipv6-icmp"] = ProtoIcmpv6,
+        ["icmp6"] = ProtoIcmpv6,
+        ["ospf"] = 89,
+        ["sctp"] = ProtoSctp
     };
 
     public static string? Compute(
@@ -34,26 +47,83 @@ public static class CommunityIdCalculator
 
         if (ipA.AddressFamily != ipB.AddressFamily)
             return null;
-        var requiresPorts = protoNum is 6 or 17 or 132; // TCP, UDP, SCTP
-        if (requiresPorts && (!srcPort.HasValue || !dstPort.HasValue))
-            return null;
-
-        if ((srcPort.HasValue && (srcPort.Value < 0 || srcPort.Value > ushort.MaxValue)) ||
-            (dstPort.HasValue && (dstPort.Value < 0 || dstPort.Value > ushort.MaxValue)))
-            return null;
 
         var bytesA = ipA.GetAddressBytes();
         var bytesB = ipB.GetAddressBytes();
-        var portA = (ushort)(srcPort ?? 0);
-        var portB = (ushort)(dstPort ?? 0);
 
-        if (CompareEndpoints(bytesA, portA, bytesB, portB) > 0)
+        bool includePorts;
+        bool isOneWay = false;
+        ushort portA = 0;
+        ushort portB = 0;
+
+        if (protoNum is ProtoTcp or ProtoUdp or ProtoSctp)
         {
-            (bytesA, bytesB) = (bytesB, bytesA);
-            (portA, portB) = (portB, portA);
+            if (!srcPort.HasValue || !dstPort.HasValue)
+                return null;
+
+            if (srcPort.Value < 0 || srcPort.Value > ushort.MaxValue ||
+                dstPort.Value < 0 || dstPort.Value > ushort.MaxValue)
+                return null;
+
+            includePorts = true;
+            portA = (ushort)srcPort.Value;
+            portB = (ushort)dstPort.Value;
+        }
+        else if (protoNum is ProtoIcmp or ProtoIcmpv6)
+        {
+            if (srcPort.HasValue)
+            {
+                if (srcPort.Value < 0 || srcPort.Value > byte.MaxValue)
+                    return null;
+                if (dstPort.HasValue && (dstPort.Value < 0 || dstPort.Value > byte.MaxValue))
+                    return null;
+
+                var icmpType = (byte)srcPort.Value;
+                var icmpCode = (byte)(dstPort ?? 0);
+                includePorts = true;
+
+                if (TryGetIcmpEquivalentType(protoNum, icmpType, out var equivType))
+                {
+                    portA = icmpType;
+                    portB = equivType;
+                    isOneWay = false;
+                }
+                else
+                {
+                    portA = icmpType;
+                    portB = icmpCode;
+                    isOneWay = true;
+                }
+            }
+            else
+            {
+                if (dstPort.HasValue)
+                    return null;
+                includePorts = false;
+            }
+        }
+        else
+        {
+            // Portless IP protocols (e.g., GRE, ESP, AH, OSPF): omit trailing 4 port bytes per Community ID v1 spec.
+            includePorts = false;
         }
 
-        var buffer = new byte[2 + bytesA.Length + bytesB.Length + 6];
+        if (!isOneWay)
+        {
+            var cmp = includePorts
+                ? CompareEndpoints(bytesA, portA, bytesB, portB)
+                : CompareAddresses(bytesA, bytesB);
+
+            if (cmp > 0)
+            {
+                (bytesA, bytesB) = (bytesB, bytesA);
+                if (includePorts)
+                    (portA, portB) = (portB, portA);
+            }
+        }
+
+        var payloadLength = 2 + bytesA.Length + bytesB.Length + 2 + (includePorts ? 4 : 0);
+        var buffer = new byte[payloadLength];
         var offset = 0;
 
         BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), seed);
@@ -68,10 +138,13 @@ public static class CommunityIdCalculator
         buffer[offset++] = protoNum;
         buffer[offset++] = 0;
 
-        BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), portA);
-        offset += 2;
+        if (includePorts)
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), portA);
+            offset += 2;
 
-        BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), portB);
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), portB);
+        }
 
         var hash = SHA1.HashData(buffer);
         return $"1:{Convert.ToBase64String(hash)}";
@@ -79,18 +152,64 @@ public static class CommunityIdCalculator
 
     private static bool TryResolveProtocol(string proto, out byte protoNum)
     {
-        if (ProtocolNumbers.TryGetValue(proto.Trim(), out protoNum))
+        var trimmed = proto.Trim();
+        if (ProtocolNumbers.TryGetValue(trimmed, out protoNum))
             return true;
-        return byte.TryParse(proto.Trim(), out protoNum);
+        return byte.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out protoNum);
     }
 
-    private static int CompareEndpoints(byte[] ipA, ushort portA, byte[] ipB, ushort portB)
+    private static bool TryGetIcmpEquivalentType(byte protoNum, byte type, out byte equivalentType)
+    {
+        if (protoNum == ProtoIcmp)
+        {
+            switch (type)
+            {
+                case 8: equivalentType = 0; return true;   // Echo Request -> Reply
+                case 0: equivalentType = 8; return true;   // Echo Reply -> Request
+                case 9: equivalentType = 10; return true;  // Router Advertisement -> Solicitation
+                case 10: equivalentType = 9; return true;  // Router Solicitation -> Advertisement
+                case 13: equivalentType = 14; return true; // Timestamp Request -> Reply
+                case 14: equivalentType = 13; return true; // Timestamp Reply -> Request
+                case 15: equivalentType = 16; return true; // Info Request -> Reply
+                case 16: equivalentType = 15; return true; // Info Reply -> Request
+                case 17: equivalentType = 18; return true; // Mask Request -> Reply
+                case 18: equivalentType = 17; return true; // Mask Reply -> Request
+                default: equivalentType = 0; return false;
+            }
+        }
+
+        // ICMPv6 (proto 58)
+        switch (type)
+        {
+            case 128: equivalentType = 129; return true; // Echo Request -> Reply
+            case 129: equivalentType = 128; return true; // Echo Reply -> Request
+            case 130: equivalentType = 131; return true; // MLD Listener Query -> Report
+            case 131: equivalentType = 130; return true; // MLD Listener Report -> Query
+            case 133: equivalentType = 134; return true; // Router Solicitation -> Advertisement
+            case 134: equivalentType = 133; return true; // Router Advertisement -> Solicitation
+            case 135: equivalentType = 136; return true; // Neighbor Solicitation -> Advertisement
+            case 136: equivalentType = 135; return true; // Neighbor Advertisement -> Solicitation
+            case 139: equivalentType = 140; return true; // Node Info Query -> Response
+            case 140: equivalentType = 139; return true; // Node Info Response -> Query
+            case 144: equivalentType = 145; return true; // HAAD Request -> Reply
+            case 145: equivalentType = 144; return true; // HAAD Reply -> Request
+            default: equivalentType = 0; return false;
+        }
+    }
+
+    private static int CompareAddresses(byte[] ipA, byte[] ipB)
     {
         for (var i = 0; i < ipA.Length; i++)
         {
             var cmp = ipA[i].CompareTo(ipB[i]);
             if (cmp != 0) return cmp;
         }
-        return portA.CompareTo(portB);
+        return 0;
+    }
+
+    private static int CompareEndpoints(byte[] ipA, ushort portA, byte[] ipB, ushort portB)
+    {
+        var cmp = CompareAddresses(ipA, ipB);
+        return cmp != 0 ? cmp : portA.CompareTo(portB);
     }
 }
