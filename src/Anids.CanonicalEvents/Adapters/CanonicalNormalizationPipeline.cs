@@ -138,7 +138,7 @@ public sealed class CanonicalNormalizationPipeline
         }
         catch (Exception ex) when (ex is FormatException or KeyNotFoundException or InvalidOperationException
                                        or JsonException or NotSupportedException or ArgumentException
-                                       or OverflowException or ContractValidationException)
+                                       or OverflowException or ContractValidationException or EventConflictException)
         {
             lock (_quarantineLock)
             {
