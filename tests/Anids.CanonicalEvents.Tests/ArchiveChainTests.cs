@@ -1,0 +1,192 @@
+﻿using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Anids.CanonicalEvents.Layer1;
+using Xunit;
+
+namespace Anids.CanonicalEvents.Tests;
+
+public sealed class ArchiveChainTests
+{
+    private static string TempPath() => Path.Combine(Path.GetTempPath(), $"anids-chain-{Guid.NewGuid():N}.ndjson");
+
+    private static void Cleanup(string path)
+    {
+        foreach (var p in new[] { path, path + ".anchor", path + ".tmp", path + ".anchor.tmp" })
+            if (File.Exists(p)) File.Delete(p);
+    }
+
+    private static NativeArchiveEntry Add(INativeArchive a, int n, DateTimeOffset? at = null) =>
+        a.Append("{\"a\":" + n + "}", "s1", "b1", "zeek", "6.0", "sha256:1", "span-a", archiveTimestampUtc: at);
+
+    private static List<NativeArchiveEntry> Load(string path) =>
+        File.ReadAllLines(path).Where(l => !string.IsNullOrWhiteSpace(l))
+            .Select(l => JsonSerializer.Deserialize<NativeArchiveEntry>(l)!).ToList();
+
+    private static void Save(string path, IEnumerable<NativeArchiveEntry> entries) =>
+        File.WriteAllLines(path, entries.Select(e => JsonSerializer.Serialize(e)));
+
+    private static string Sha(string s) =>
+        $"sha256:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant()}";
+
+    [Fact]
+    public void IntactChain_Verifies_InMemoryAndFile()
+    {
+        var mem = new InMemoryNativeArchive();
+        for (var i = 1; i <= 3; i++) Add(mem, i);
+        var memResult = mem.VerifyChain();
+        Assert.True(memResult.IsValid);
+        Assert.Equal(3, memResult.ChainedEntries);
+        Assert.Equal(3, mem.GetChainHead()!.Sequence);
+
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            var e1 = Add(file, 1);
+            var e2 = Add(file, 2);
+            Assert.Equal(ArchiveChain.Genesis, e1.PreviousChainHash);
+            Assert.Equal(e1.ChainHash, e2.PreviousChainHash);
+            Assert.True(file.VerifyChain().IsValid);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void ModifiedContent_IsDetected_EvenWhenContentHashIsRecomputed()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            for (var i = 1; i <= 3; i++) Add(file, i);
+            var entries = Load(path);
+
+            // naive tamper: change the record only
+            var naive = entries.ToList();
+            naive[1] = naive[1] with { RawJson = """{"a":9}""" };
+            Save(path, naive);
+            var r1 = file.VerifyChain();
+            Assert.False(r1.IsValid);
+            Assert.Equal(entries[1].RawRecordRef, r1.BrokenAtRef);
+
+            // smart tamper: change the record AND recompute its content hash
+            var smart = entries.ToList();
+            smart[1] = smart[1] with { RawJson = """{"a":9}""", RawRecordHash = Sha("""{"a":9}""") };
+            Save(path, smart);
+            var r2 = file.VerifyChain();
+            Assert.False(r2.IsValid);
+            Assert.Contains("chain hash mismatch", r2.Error);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void DeletedMiddleRecord_IsDetected()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            for (var i = 1; i <= 4; i++) Add(file, i);
+            var entries = Load(path);
+            entries.RemoveAt(1);
+            Save(path, entries);
+
+            var result = file.VerifyChain();
+            Assert.False(result.IsValid);
+            Assert.Equal(entries[1].RawRecordRef, result.BrokenAtRef);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void ReorderedRecords_AreDetected()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            for (var i = 1; i <= 4; i++) Add(file, i);
+            var entries = Load(path);
+            (entries[1], entries[2]) = (entries[2], entries[1]);
+            Save(path, entries);
+
+            Assert.False(file.VerifyChain().IsValid);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void TailTruncation_NeedsAnExternallyStoredHead()
+    {
+        var path = TempPath();
+        try
+        {
+            var file = new AppendOnlyFileNativeArchive(path);
+            for (var i = 1; i <= 3; i++) Add(file, i);
+            var storedHead = file.GetChainHead();
+
+            var entries = Load(path);
+            entries.RemoveAt(entries.Count - 1);
+            Save(path, entries);
+
+            Assert.True(file.VerifyChain().IsValid);                   // known limitation without an external head
+            Assert.False(file.VerifyChain(expectedHead: storedHead).IsValid); // detected with it
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void Purge_KeepsChainVerifiable_AcrossReopen_AndDetectsAnchorRemoval()
+    {
+        var path = TempPath();
+        try
+        {
+            var retention = new RetentionPolicy(TimeSpan.FromDays(1));
+            var file = new AppendOnlyFileNativeArchive(path, retention);
+            var old = DateTimeOffset.UtcNow.AddDays(-5);
+            Add(file, 1, old);
+            Add(file, 2, old);
+            Add(file, 3);
+            Add(file, 4);
+
+            Assert.Equal(2, file.PurgeExpired(DateTimeOffset.UtcNow));
+            var afterPurge = file.VerifyChain();
+            Assert.True(afterPurge.IsValid);
+            Assert.Equal(2, afterPurge.ChainedEntries);
+
+            Add(file, 5);
+            var reopened = new AppendOnlyFileNativeArchive(path, retention);
+            var e6 = Add(reopened, 6);
+            Assert.Equal(6, e6.Sequence);
+            Assert.True(reopened.VerifyChain().IsValid);
+
+            File.Delete(path + ".anchor");   // attacker removes the anchor to hide the purge
+            Assert.False(reopened.VerifyChain().IsValid);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void LegacyUnchainedLines_AreStillReadable_AndChainStartsAfterThem()
+    {
+        var path = TempPath();
+        try
+        {
+            var legacy = Add(new InMemoryNativeArchive(), 1) with { Sequence = 0, PreviousChainHash = null, ChainHash = null };
+            Save(path, [legacy]);
+
+            var file = new AppendOnlyFileNativeArchive(path);
+            var first = Add(file, 2);
+            Add(file, 3);
+
+            Assert.Equal(ArchiveChain.Genesis, first.PreviousChainHash);
+            var result = file.VerifyChain();
+            Assert.True(result.IsValid);
+            Assert.Equal(1, result.LegacyEntries);
+            Assert.Equal(2, result.ChainedEntries);
+        }
+        finally { Cleanup(path); }
+    }
+}
