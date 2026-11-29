@@ -214,11 +214,27 @@ public static class ArchiveChain
             corruptedContentIndices);
     }
 
+    internal static string FormatRawRecordRef(string sensorId, DateTimeOffset archivedAtUtc, long sequence)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sensorId);
+        var escapedSensorId = Uri.EscapeDataString(sensorId);
+        var utc = archivedAtUtc.ToUniversalTime();
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"archive://{escapedSensorId}/{utc:yyyy/MM/dd}/record-{sequence:D6}");
+    }
+
     private static bool TryParseRecordSequence(string rawRecordRef, out long sequence)
     {
         var idx = rawRecordRef.LastIndexOf("record-", StringComparison.Ordinal);
-        if (idx >= 0 && long.TryParse(rawRecordRef[(idx + "record-".Length)..], out sequence))
+        if (idx >= 0 && long.TryParse(
+                rawRecordRef[(idx + "record-".Length)..],
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out sequence))
+        {
             return true;
+        }
 
         sequence = 0;
         return false;

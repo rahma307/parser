@@ -260,7 +260,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                 throw new InvalidOperationException("Archive state requires recovery after an unrecovered write failure; reopen the archive before appending.");
 
             var nextSequence = _sequence + 1;
-            var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{nextSequence:D6}";
+            var rawRef = ArchiveChain.FormatRawRecordRef(sensorId, now, nextSequence);
             var entry = new NativeArchiveEntry(
                 RawRecordRef: rawRef,
                 RawRecordHash: hashString,

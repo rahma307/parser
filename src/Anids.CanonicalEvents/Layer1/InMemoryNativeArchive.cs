@@ -165,7 +165,7 @@ public sealed class InMemoryNativeArchive : IArchiveStore
             lock (_lock)
             {
                 _sequence++;
-                var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{_sequence:D6}";
+                var rawRef = ArchiveChain.FormatRawRecordRef(sensorId, now, _sequence);
                 var entry = new NativeArchiveEntry(
                     RawRecordRef: rawRef,
                     RawRecordHash: hashString,
