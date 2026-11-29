@@ -169,25 +169,39 @@ namespace Anids.CanonicalEvents.Layer1;
 /// </summary>
 public sealed class AppendOnlyFileNativeArchive : INativeArchive
 {
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
     private readonly string _archiveFilePath;
     private readonly string _anchorFilePath;
     private readonly RetentionPolicy _retentionPolicy;
     private readonly IArchiveAccessPolicy _accessPolicy;
+    private readonly Func<string, FileStream> _writeStreamFactory;
     private readonly object _fileLock = new();
     private long _sequence;
     private long _headSequence;
     private string _headHash = ArchiveChain.Genesis;
+    private bool _requiresRecovery;
 
     public AppendOnlyFileNativeArchive(
         string archiveFilePath,
         RetentionPolicy? retentionPolicy = null,
         IArchiveAccessPolicy? accessPolicy = null)
+        : this(archiveFilePath, retentionPolicy, accessPolicy, writeStreamFactory: null)
+    {
+    }
+
+    internal AppendOnlyFileNativeArchive(
+        string archiveFilePath,
+        RetentionPolicy? retentionPolicy,
+        IArchiveAccessPolicy? accessPolicy,
+        Func<string, FileStream>? writeStreamFactory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archiveFilePath);
         _archiveFilePath = archiveFilePath;
         _anchorFilePath = archiveFilePath + ".anchor";
         _retentionPolicy = retentionPolicy ?? new RetentionPolicy(TimeSpan.FromDays(30));
         _accessPolicy = accessPolicy ?? new RoleBasedArchiveAccessPolicy();
+        _writeStreamFactory = writeStreamFactory ?? DefaultOpenWriteStream;
 
         var dir = Path.GetDirectoryName(_archiveFilePath);
         if (!string.IsNullOrWhiteSpace(dir))
@@ -195,6 +209,9 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
 
         RecoverState();
     }
+
+    private static FileStream DefaultOpenWriteStream(string path) =>
+        new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
 
     public NativeArchiveEntry Append(
         string rawJson,
@@ -217,6 +234,9 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
 
         lock (_fileLock)
         {
+            if (_requiresRecovery)
+                throw new InvalidOperationException("Archive state requires recovery after an unrecovered write failure; reopen the archive before appending.");
+
             var nextSequence = _sequence + 1;
             var rawRef = $"archive://{sensorId}/{now:yyyy/MM/dd}/record-{nextSequence:D6}";
             var entry = new NativeArchiveEntry(
@@ -235,7 +255,49 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
 
             var sealedEntry = ArchiveChain.Seal(entry, nextSequence, _headHash);
             var line = JsonSerializer.Serialize(sealedEntry);
-            File.AppendAllText(_archiveFilePath, line + Environment.NewLine, Encoding.UTF8);
+
+            var persistedToDisk = false;
+            try
+            {
+                using var stream = _writeStreamFactory(_archiveFilePath);
+                var preWriteLength = stream.Length;
+                var needsLeadingNewline = false;
+                if (preWriteLength > 0)
+                {
+                    stream.Seek(-1, SeekOrigin.End);
+                    needsLeadingNewline = stream.ReadByte() != '\n';
+                }
+
+                var textToWrite = (needsLeadingNewline ? Environment.NewLine : string.Empty) + line + Environment.NewLine;
+                var payloadBytes = Utf8NoBom.GetBytes(textToWrite);
+
+                stream.Position = preWriteLength;
+                try
+                {
+                    stream.Write(payloadBytes, 0, payloadBytes.Length);
+                    stream.Flush(flushToDisk: true);
+                    persistedToDisk = true;
+                }
+                catch
+                {
+                    try
+                    {
+                        stream.SetLength(preWriteLength);
+                        stream.Flush(flushToDisk: true);
+                    }
+                    catch
+                    {
+                        _requiresRecovery = true;
+                    }
+                    throw;
+                }
+            }
+            catch
+            {
+                if (persistedToDisk)
+                    _requiresRecovery = true;
+                throw;
+            }
 
             _sequence = nextSequence;
             _headHash = sealedEntry.ChainHash!;
@@ -319,7 +381,7 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
     {
         lock (_fileLock)
         {
-            var entries = ReadAllInternal();
+            var entries = RecoverEntriesAndRepairTail();
             var anchor = ReadAnchor();
 
             _sequence = Math.Max(ResolveHighestSequence(entries), anchor?.Sequence ?? 0);
@@ -338,6 +400,146 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
         }
     }
 
+    private IReadOnlyList<NativeArchiveEntry> RecoverEntriesAndRepairTail()
+    {
+        if (!File.Exists(_archiveFilePath))
+            return Array.Empty<NativeArchiveEntry>();
+
+        byte[] fileBytes;
+        using (var readStream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            fileBytes = new byte[readStream.Length];
+            readStream.ReadExactly(fileBytes);
+        }
+
+        if (fileBytes.Length == 0)
+            return Array.Empty<NativeArchiveEntry>();
+
+        var offset = (fileBytes.Length >= 3 && fileBytes[0] == 0xEF && fileBytes[1] == 0xBB && fileBytes[2] == 0xBF) ? 3 : 0;
+        var segments = new List<(int Start, int End, bool HasNewline)>();
+
+        while (offset < fileBytes.Length)
+        {
+            var nlOffset = Array.IndexOf(fileBytes, (byte)'\n', offset);
+            var end = nlOffset >= 0 ? nlOffset + 1 : fileBytes.Length;
+            var hasNewline = nlOffset >= 0;
+
+            var trimmed = TrimAsciiWhitespace(fileBytes.AsSpan(offset, end - offset));
+            if (!trimmed.IsEmpty)
+                segments.Add((offset, end, hasNewline));
+
+            offset = end;
+        }
+
+        var entries = new List<NativeArchiveEntry>(segments.Count);
+        long lastValidEndOffset = 0;
+        var needsTruncate = false;
+        var needsTrailingNewline = false;
+
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var seg = segments[i];
+            var isLast = i == segments.Count - 1;
+            var trimmed = TrimAsciiWhitespace(fileBytes.AsSpan(seg.Start, seg.End - seg.Start));
+
+            try
+            {
+                var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(trimmed);
+                ValidateRequiredEntryFields(entry);
+
+                entries.Add(entry!);
+                lastValidEndOffset = seg.End;
+
+                if (isLast && !seg.HasNewline)
+                    needsTrailingNewline = true;
+            }
+            catch (JsonException)
+            {
+                if (isLast && !seg.HasNewline && IsTruncatedJsonRecord(trimmed))
+                {
+                    needsTruncate = true;
+                    break;
+                }
+
+                throw;
+            }
+        }
+
+        if (needsTruncate)
+        {
+            using var repairStream = DefaultOpenWriteStream(_archiveFilePath);
+            repairStream.SetLength(lastValidEndOffset);
+            repairStream.Flush(flushToDisk: true);
+        }
+        else if (needsTrailingNewline)
+        {
+            var nlBytes = Utf8NoBom.GetBytes(Environment.NewLine);
+            using var repairStream = DefaultOpenWriteStream(_archiveFilePath);
+            repairStream.Seek(0, SeekOrigin.End);
+            repairStream.Write(nlBytes, 0, nlBytes.Length);
+            repairStream.Flush(flushToDisk: true);
+        }
+
+        return entries;
+    }
+
+    private static void ValidateRequiredEntryFields(NativeArchiveEntry? entry)
+    {
+        if (entry is null ||
+            string.IsNullOrWhiteSpace(entry.RawRecordRef) ||
+            string.IsNullOrWhiteSpace(entry.RawRecordHash) ||
+            string.IsNullOrWhiteSpace(entry.SensorId) ||
+            string.IsNullOrWhiteSpace(entry.SensorEpoch) ||
+            string.IsNullOrWhiteSpace(entry.SensorProduct) ||
+            string.IsNullOrWhiteSpace(entry.SensorVersion) ||
+            string.IsNullOrWhiteSpace(entry.SensorConfigHash) ||
+            string.IsNullOrWhiteSpace(entry.ObservationPoint) ||
+            entry.ArchivedAtUtc == default ||
+            string.IsNullOrWhiteSpace(entry.RawJson))
+        {
+            throw new JsonException("Archive record is missing required fields.");
+        }
+    }
+
+    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> span)
+    {
+        var start = 0;
+        while (start < span.Length && span[start] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            start++;
+
+        var end = span.Length - 1;
+        while (end >= start && span[end] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            end--;
+
+        return start > end ? ReadOnlySpan<byte>.Empty : span.Slice(start, end - start + 1);
+    }
+
+    private static bool IsTruncatedJsonRecord(ReadOnlySpan<byte> trimmedBytes)
+    {
+        if (trimmedBytes.IsEmpty)
+            return false;
+
+        var reader = new Utf8JsonReader(trimmedBytes, isFinalBlock: false, state: default);
+        var startedObject = false;
+        try
+        {
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.StartObject && reader.CurrentDepth == 0)
+                    startedObject = true;
+
+                if (reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == 0)
+                    return false; // Complete JSON object, not truncated.
+            }
+
+            return startedObject;
+        }
+        catch (JsonException)
+        {
+            return false; // Malformed JSON syntax, not a clean truncation.
+        }
+    }
+
     private ChainPoint? ReadAnchor()
     {
         if (!File.Exists(_anchorFilePath))
@@ -353,7 +555,9 @@ public sealed class AppendOnlyFileNativeArchive : INativeArchive
                 return Array.Empty<NativeArchiveEntry>();
 
             var result = new List<NativeArchiveEntry>();
-            foreach (var line in File.ReadLines(_archiveFilePath, Encoding.UTF8))
+            using var stream = new FileStream(_archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            while (reader.ReadLine() is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);

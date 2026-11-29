@@ -5,4 +5,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>Anids.CanonicalEvents</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Anids.CanonicalEvents.Tests" />
+  </ItemGroup>
 </Project>
