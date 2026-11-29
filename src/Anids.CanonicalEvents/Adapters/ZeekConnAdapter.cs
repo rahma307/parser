@@ -199,15 +199,21 @@ public sealed class ZeekConnAdapter : ISensorAdapter
         if (root.TryGetProperty("query", out _) ||
             root.TryGetProperty("trans_id", out _) ||
             root.TryGetProperty("server_name", out _) ||
-            root.TryGetProperty("ssl_history", out _))
+            root.TryGetProperty("ssl_history", out _) ||
+            root.TryGetProperty("pkts_proc", out _) ||
+            root.TryGetProperty("pkts_dropped", out _))
         {
             return false;
         }
 
+        if (!root.TryGetProperty("uid", out _))
+            return false;
+
         return root.TryGetProperty("conn_state", out _) ||
+               root.TryGetProperty("history", out _) ||
+               root.TryGetProperty("orig_bytes", out _) ||
                root.TryGetProperty("orig_pkts", out _) ||
-               root.TryGetProperty("orig_ip_bytes", out _) ||
-               root.TryGetProperty("duration", out _);
+               root.TryGetProperty("orig_ip_bytes", out _);
     }
 
     public CanonicalEvent Normalize(
@@ -273,14 +279,15 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             entry.SensorId, entry.SensorEpoch, entry.SensorProduct,
             entry.SensorVersion, entry.SensorConfigHash, entry.ObservationPoint);
 
-        var eventId = CanonicalEvent.BuildRetrySafeEventId(source, uid, EventType.flow_summary);
+        var sourceRecordId = !string.IsNullOrWhiteSpace(entry.NativeRecordId) ? entry.NativeRecordId : uid;
+        var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.flow_summary);
 
         return new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.flow_summary,
             eventId,
-            new EventIdentity(producerId, producerEpoch, uid),
+            new EventIdentity(producerId, producerEpoch, sourceRecordId),
             source,
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(uid, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
