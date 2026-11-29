@@ -60,7 +60,7 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
         var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
 
         long? totalPkts = null;
-        long? totalL3Bytes = null;
+        long? totalWireBytes = null;
         double? ageSeconds = null;
         DateTimeOffset? rawFlowStart = null;
         DateTimeOffset? rawFlowEnd = null;
@@ -76,10 +76,11 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             if (pktsToServer.HasValue && pktsToClient.HasValue)
                 totalPkts = pktsToServer.Value + pktsToClient.Value;
 
+            // Suricata src/flow.c accumulates GET_PKT_LEN(p) (full captured frame including L2 header) -> WireBytes.
             var bytesToServer = JsonHelper.GetOptionalLong(flowEl, "bytes_toserver");
             var bytesToClient = JsonHelper.GetOptionalLong(flowEl, "bytes_toclient");
             if (bytesToServer.HasValue && bytesToClient.HasValue)
-                totalL3Bytes = bytesToServer.Value + bytesToClient.Value;
+                totalWireBytes = bytesToServer.Value + bytesToClient.Value;
 
             rawFlowStart = ReadStrictOptionalTimestampUtc(flowEl, "start");
             rawFlowEnd = ReadStrictOptionalTimestampUtc(flowEl, "end");
@@ -145,7 +146,8 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
 
         var missingReasons = new Dictionary<string, MissingReason>();
         if (!totalPkts.HasValue) missingReasons["packets"] = MissingReason.not_observed;
-        if (!totalL3Bytes.HasValue) missingReasons["l3_bytes"] = MissingReason.not_observed;
+        if (!totalWireBytes.HasValue) missingReasons["wire_bytes"] = MissingReason.not_observed;
+        missingReasons["l3_bytes"] = MissingReason.not_observed;
         missingReasons["l4_payload_bytes"] = MissingReason.not_observed;
 
         var source = new SourceProvenance(
@@ -164,7 +166,7 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             source,
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
-            new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(totalPkts, totalL3Bytes, null, null)),
+            new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(totalPkts, null, null, totalWireBytes)),
             new FlowSummaryPayload(FlowStage.final, durationSeconds, flowState, null, true, JsonHelper.GetOptionalString(root, "app_proto"), flowStartTime, flowEndTime),
             new ObservationQuality(false, false, null, null, missingReasons),
             entry.RawRecordRef,
