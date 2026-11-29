@@ -392,14 +392,14 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         using var bounded = new BoundedReadStream(fileStream, snapshotLength);
         using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: false);
 
+        var lineNumber = 0;
         while (reader.ReadLine() is { } line)
         {
+            lineNumber++;
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
-            var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
-            ValidateRequiredEntryFields(entry);
-            yield return entry!;
+            yield return DeserializeAndValidateLine(line, lineNumber);
         }
     }
 
@@ -592,17 +592,19 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             return Array.Empty<NativeArchiveEntry>();
 
         var offset = (fileBytes.Length >= 3 && fileBytes[0] == 0xEF && fileBytes[1] == 0xBB && fileBytes[2] == 0xBF) ? 3 : 0;
-        var segments = new List<(int Start, int End, bool HasNewline)>();
+        var segments = new List<(int Start, int End, bool HasNewline, int LineNumber)>();
+        var physicalLineNumber = 0;
 
         while (offset < fileBytes.Length)
         {
+            physicalLineNumber++;
             var nlOffset = Array.IndexOf(fileBytes, (byte)'\n', offset);
             var end = nlOffset >= 0 ? nlOffset + 1 : fileBytes.Length;
             var hasNewline = nlOffset >= 0;
 
             var trimmed = TrimAsciiWhitespace(fileBytes.AsSpan(offset, end - offset));
             if (!trimmed.IsEmpty)
-                segments.Add((offset, end, hasNewline));
+                segments.Add((offset, end, hasNewline, physicalLineNumber));
 
             offset = end;
         }
@@ -621,7 +623,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             try
             {
                 var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(trimmed);
-                ValidateRequiredEntryFields(entry);
+                ValidateRequiredEntryFields(entry, seg.LineNumber);
 
                 entries.Add(entry!);
                 _refIndex[entry!.RawRecordRef] = (seg.Start, seg.End - seg.Start);
@@ -630,7 +632,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                 if (isLast && !seg.HasNewline)
                     needsTrailingNewline = true;
             }
-            catch (JsonException)
+            catch (JsonException ex)
             {
                 if (isLast && !seg.HasNewline && IsTruncatedJsonRecord(trimmed))
                 {
@@ -638,7 +640,10 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
                     break;
                 }
 
-                throw;
+                if (ex.Message.StartsWith("Archive line ", StringComparison.Ordinal))
+                    throw;
+
+                throw new JsonException($"Archive line {seg.LineNumber} is invalid JSON: {ex.Message}", ex);
             }
         }
 
@@ -660,10 +665,29 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
         return entries;
     }
 
-    private static void ValidateRequiredEntryFields(NativeArchiveEntry? entry)
+    private static NativeArchiveEntry DeserializeAndValidateLine(string line, int lineNumber)
     {
-        if (entry is null ||
-            string.IsNullOrWhiteSpace(entry.RawRecordRef) ||
+        NativeArchiveEntry? entry;
+        try
+        {
+            entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
+        }
+        catch (JsonException ex)
+        {
+            throw new JsonException($"Archive line {lineNumber} is invalid JSON: {ex.Message}", ex);
+        }
+
+        ValidateRequiredEntryFields(entry, lineNumber);
+        return entry!;
+    }
+
+    private static void ValidateRequiredEntryFields(NativeArchiveEntry? entry, int? lineNumber = null)
+    {
+        var location = lineNumber.HasValue ? $"Archive line {lineNumber.Value}" : "Archive record";
+        if (entry is null)
+            throw new JsonException($"{location} deserialized to null.");
+
+        if (string.IsNullOrWhiteSpace(entry.RawRecordRef) ||
             string.IsNullOrWhiteSpace(entry.RawRecordHash) ||
             string.IsNullOrWhiteSpace(entry.SensorId) ||
             string.IsNullOrWhiteSpace(entry.SensorEpoch) ||
@@ -674,7 +698,7 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
             entry.ArchivedAtUtc == default ||
             string.IsNullOrWhiteSpace(entry.RawJson))
         {
-            throw new JsonException("Archive record is missing required fields.");
+            throw new JsonException($"{location} is missing required fields.");
         }
     }
 
@@ -763,12 +787,12 @@ public sealed class AppendOnlyFileNativeArchive : IArchiveStore
     {
         var result = new List<NativeArchiveEntry>();
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        var lineNumber = 0;
         while (reader.ReadLine() is { } line)
         {
+            lineNumber++;
             if (string.IsNullOrWhiteSpace(line)) continue;
-            var entry = JsonSerializer.Deserialize<NativeArchiveEntry>(line);
-            ValidateRequiredEntryFields(entry);
-            result.Add(entry!);
+            result.Add(DeserializeAndValidateLine(line, lineNumber));
         }
         return result;
     }
