@@ -276,10 +276,19 @@ using Anids.CanonicalEvents.Contracts;
 
 namespace Anids.CanonicalEvents.Features;
 
+public sealed record StatefulFeatureEngineOptions
+{
+    public TimeSpan WindowSize { get; init; } = TimeSpan.FromMinutes(5);
+    public TimeSpan BaselineTtl { get; init; } = TimeSpan.FromHours(1);
+    public TimeSpan FlowOverlapTolerance { get; init; } = TimeSpan.FromSeconds(5);
+    public TimeSpan BaselineHalfLife { get; init; } = TimeSpan.FromMinutes(15);
+    public TimeSpan MaxFutureClockSkew { get; init; } = TimeSpan.FromMinutes(5);
+}
+
 /// <summary>
 /// Sliding-window feature engine. Per-entity windows and baselines, periodic eviction of idle
-/// state (windows AND baselines), cumulative-flow de-duplication, and a baseline delta that is
-/// computed against the baseline BEFORE the current sample is added.
+/// state (windows AND baselines), cumulative-flow de-duplication, time-decayed EWMA baselines,
+/// future-clock-skew sweep protection, and a baseline delta computed BEFORE the current sample is added.
 /// </summary>
 public sealed class StatefulFeatureEngine
 {
@@ -290,8 +299,12 @@ public sealed class StatefulFeatureEngine
         public DateTimeOffset LastUpdatedUtc;
     }
 
+    private const double MinSameTimestampAlpha = 0.1;
+
     private readonly TimeSpan _windowSize;
     private readonly TimeSpan _baselineTtl;
+    private readonly TimeSpan _baselineHalfLife;
+    private readonly TimeSpan _maxFutureClockSkew;
     private readonly TimeSpan _flowOverlapTolerance;
     private readonly TimeSpan _sweepInterval;
     private readonly Dictionary<string, List<CanonicalEvent>> _entityWindows = new(StringComparer.Ordinal);
@@ -303,12 +316,29 @@ public sealed class StatefulFeatureEngine
         TimeSpan? windowSize = null,
         TimeSpan? baselineTtl = null,
         TimeSpan? flowOverlapTolerance = null)
+        : this(new StatefulFeatureEngineOptions
+        {
+            WindowSize = windowSize ?? TimeSpan.FromMinutes(5),
+            BaselineTtl = baselineTtl ?? TimeSpan.FromHours(1),
+            FlowOverlapTolerance = flowOverlapTolerance ?? TimeSpan.FromSeconds(5)
+        })
     {
-        _windowSize = windowSize ?? TimeSpan.FromMinutes(5);
-        _baselineTtl = baselineTtl ?? TimeSpan.FromHours(1);
-        var tolerance = flowOverlapTolerance ?? TimeSpan.FromSeconds(5);
-        ArgumentOutOfRangeException.ThrowIfLessThan(tolerance, TimeSpan.Zero, nameof(flowOverlapTolerance));
-        _flowOverlapTolerance = tolerance;
+    }
+
+    public StatefulFeatureEngine(StatefulFeatureEngineOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.WindowSize, TimeSpan.Zero, nameof(options.WindowSize));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.BaselineTtl, TimeSpan.Zero, nameof(options.BaselineTtl));
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.FlowOverlapTolerance, TimeSpan.Zero, nameof(options.FlowOverlapTolerance));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.BaselineHalfLife, TimeSpan.Zero, nameof(options.BaselineHalfLife));
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxFutureClockSkew, TimeSpan.Zero, nameof(options.MaxFutureClockSkew));
+
+        _windowSize = options.WindowSize;
+        _baselineTtl = options.BaselineTtl;
+        _flowOverlapTolerance = options.FlowOverlapTolerance;
+        _baselineHalfLife = options.BaselineHalfLife;
+        _maxFutureClockSkew = options.MaxFutureClockSkew;
         _sweepInterval = TimeSpan.FromTicks(Math.Max(_windowSize.Ticks / 2, TimeSpan.TicksPerSecond));
     }
 
@@ -320,13 +350,18 @@ public sealed class StatefulFeatureEngine
 
     public (SupervisedFeatureView Supervised, UnsupervisedFeatureView Unsupervised) UpdateAndExtract(CanonicalEvent ev)
     {
+        ArgumentNullException.ThrowIfNull(ev);
         var eventTimeUtc = ev.Time.EventTime.ToUniversalTime();
-        var cutoff = eventTimeUtc - _windowSize;
+        var ingestTimeUtc = ev.Time.IngestTime.ToUniversalTime();
+        var maxAllowedClockUtc = SafeAdd(ingestTimeUtc, _maxFutureClockSkew);
+        var effectiveClockUtc = eventTimeUtc > maxAllowedClockUtc ? maxAllowedClockUtc : eventTimeUtc;
+        var cutoff = SafeSubtract(effectiveClockUtc, _windowSize);
 
-        if (_lastSweepUtc == DateTimeOffset.MinValue || eventTimeUtc - _lastSweepUtc >= _sweepInterval)
+        if (_lastSweepUtc == DateTimeOffset.MinValue ||
+            (effectiveClockUtc > _lastSweepUtc && effectiveClockUtc - _lastSweepUtc >= _sweepInterval))
         {
-            Sweep(eventTimeUtc);
-            _lastSweepUtc = eventTimeUtc;
+            Sweep(effectiveClockUtc);
+            _lastSweepUtc = effectiveClockUtc;
         }
 
         var baseId = ev.Correlation.CommunityId ?? ev.Network.SrcIp ?? ev.EventId;
@@ -358,12 +393,27 @@ public sealed class StatefulFeatureEngine
             MissingReason.valid;
 
         // Never pollute the baseline with capture-degraded observations.
+        // Uses time-decayed EWMA so the baseline adapts to traffic drift instead of freezing after many samples.
         if (hasBytes && !degraded)
         {
             baseline ??= _baselines[entityKey] = new BaselineState();
-            baseline.Samples++;
-            baseline.MeanBytes += (totalL4Bytes - baseline.MeanBytes) / baseline.Samples;
-            baseline.LastUpdatedUtc = eventTimeUtc;
+            if (baseline.Samples == 0)
+            {
+                baseline.MeanBytes = totalL4Bytes;
+                baseline.Samples = 1;
+                baseline.LastUpdatedUtc = effectiveClockUtc;
+            }
+            else
+            {
+                var elapsedSeconds = (effectiveClockUtc - baseline.LastUpdatedUtc).TotalSeconds;
+                var alpha = elapsedSeconds > 0
+                    ? 1.0 - Math.Pow(0.5, elapsedSeconds / _baselineHalfLife.TotalSeconds)
+                    : MinSameTimestampAlpha;
+                baseline.MeanBytes = (1.0 - alpha) * baseline.MeanBytes + alpha * totalL4Bytes;
+                baseline.Samples++;
+                if (effectiveClockUtc > baseline.LastUpdatedUtc)
+                    baseline.LastUpdatedUtc = effectiveClockUtc;
+            }
         }
         _lastBaselineMeanBytes = baseline?.MeanBytes ?? 0.0;
 
@@ -655,7 +705,7 @@ public sealed class StatefulFeatureEngine
 
     private void Sweep(DateTimeOffset nowUtc)
     {
-        var windowCutoff = nowUtc - _windowSize;
+        var windowCutoff = SafeSubtract(nowUtc, _windowSize);
         List<string>? emptyEntities = null;
 
         foreach (var (key, events) in _entityWindows)
@@ -667,12 +717,28 @@ public sealed class StatefulFeatureEngine
         if (emptyEntities is not null)
             foreach (var key in emptyEntities) _entityWindows.Remove(key);
 
-        var baselineCutoff = nowUtc - _baselineTtl;
+        var baselineCutoff = SafeSubtract(nowUtc, _baselineTtl);
         List<string>? staleBaselines = null;
         foreach (var (key, state) in _baselines)
             if (state.LastUpdatedUtc < baselineCutoff)
                 (staleBaselines ??= new List<string>()).Add(key);
         if (staleBaselines is not null)
             foreach (var key in staleBaselines) _baselines.Remove(key);
+    }
+
+    private static DateTimeOffset SafeSubtract(DateTimeOffset timestamp, TimeSpan delta)
+    {
+        var ticks = timestamp.UtcTicks - delta.Ticks;
+        return ticks <= DateTimeOffset.MinValue.UtcTicks
+            ? DateTimeOffset.MinValue
+            : new DateTimeOffset(ticks, TimeSpan.Zero);
+    }
+
+    private static DateTimeOffset SafeAdd(DateTimeOffset timestamp, TimeSpan delta)
+    {
+        var ticks = timestamp.UtcTicks + delta.Ticks;
+        return ticks >= DateTimeOffset.MaxValue.UtcTicks
+            ? DateTimeOffset.MaxValue
+            : new DateTimeOffset(ticks, TimeSpan.Zero);
     }
 }
