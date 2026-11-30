@@ -125,8 +125,32 @@ public sealed class CanonicalNormalizationPipeline
         using var doc = entry.ParsePayload();
         var root = doc.RootElement;
 
-        var adapter = _adapters.FirstOrDefault(a => a.CanHandle(entry, root))
-            ?? throw new NotSupportedException($"No adapter registered for sensor product '{entry.SensorProduct}'.");
+        ISensorAdapter? adapter = null;
+        List<string>? ambiguousAdapters = null;
+        foreach (var candidate in _adapters)
+        {
+            if (!candidate.CanHandle(entry, root))
+                continue;
+
+            if (adapter is null)
+            {
+                adapter = candidate;
+            }
+            else
+            {
+                ambiguousAdapters ??= [adapter.GetType().Name];
+                ambiguousAdapters.Add(candidate.GetType().Name);
+            }
+        }
+
+        if (adapter is null)
+            throw new NotSupportedException($"No adapter registered for sensor product '{entry.SensorProduct}'.");
+
+        if (ambiguousAdapters is not null)
+        {
+            throw new InvalidOperationException(
+                $"Ambiguous adapter match for record '{entry.RawRecordRef}' (sensor product '{entry.SensorProduct}'): {string.Join(", ", ambiguousAdapters)}.");
+        }
 
         var canonical = adapter.Normalize(
             entry, root, _producerId, _producerEpoch, _communityIdSeed, ingestTimeUtc ?? DateTimeOffset.UtcNow);

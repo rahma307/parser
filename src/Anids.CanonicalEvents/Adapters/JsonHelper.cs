@@ -92,10 +92,19 @@ internal static class JsonHelper
             return DateTimeOffset.Parse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
         }
 
-        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var epochSeconds))
+        if (el.ValueKind == JsonValueKind.Number)
         {
-            var ticks = (long)Math.Round(epochSeconds * TimeSpan.TicksPerSecond);
-            return DateTimeOffset.UnixEpoch.AddTicks(ticks);
+            if (el.TryGetDecimal(out var epochSeconds))
+            {
+                var ticks = (long)decimal.Round(epochSeconds * TimeSpan.TicksPerSecond, 0, MidpointRounding.AwayFromZero);
+                return DateTimeOffset.UnixEpoch.AddTicks(ticks);
+            }
+
+            if (el.TryGetDouble(out var fallbackSeconds) && double.IsFinite(fallbackSeconds))
+            {
+                var ticks = (long)Math.Round(fallbackSeconds * TimeSpan.TicksPerSecond);
+                return DateTimeOffset.UnixEpoch.AddTicks(ticks);
+            }
         }
 
         return null;
