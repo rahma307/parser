@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using Anids.CanonicalEvents.Adapters;
 using Anids.CanonicalEvents.Interchange;
 using Anids.CanonicalEvents.Layer1;

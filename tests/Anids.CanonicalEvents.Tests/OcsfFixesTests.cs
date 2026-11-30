@@ -1,4 +1,4 @@
-﻿using Anids.CanonicalEvents.Adapters;
+using Anids.CanonicalEvents.Adapters;
 using Anids.CanonicalEvents.Interchange;
 using Anids.CanonicalEvents.Layer1;
 using Anids.CanonicalEvents.Validation;

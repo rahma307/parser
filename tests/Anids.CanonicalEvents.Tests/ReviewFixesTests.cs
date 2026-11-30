@@ -1,4 +1,4 @@
-﻿using Anids.CanonicalEvents.Adapters;
+using Anids.CanonicalEvents.Adapters;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Features;
 using Anids.CanonicalEvents.Layer1;
