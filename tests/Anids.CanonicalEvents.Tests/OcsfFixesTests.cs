@@ -20,16 +20,23 @@ public sealed class OcsfFixesTests
             .ProcessArchiveEntry(entry).Event;
 
         var ocsf = OcsfMapper.ToOcsfRecord(ev);
+        var metadata = (Dictionary<string, object?>)ocsf["metadata"]!;
+        var product = (Dictionary<string, object?>)metadata["product"]!;
         var conn = (Dictionary<string, object?>)ocsf["connection_info"]!;
-        var ext = (Dictionary<string, object?>)ocsf["anids_extension"]!;
+        var unmapped = (Dictionary<string, object?>)ocsf["unmapped"]!;
+        var ext = (Dictionary<string, object?>)unmapped["anids_extension"]!;
 
         Assert.Equal(4001, ocsf["class_uid"]);
         Assert.Equal(4, ocsf["category_uid"]);
         Assert.Equal(400106, ocsf["type_uid"]);
         Assert.Equal(1, ocsf["severity_id"]);
-        Assert.Equal("1.3.0", ((Dictionary<string, object?>)ocsf["metadata"]!)["version"]);
-        Assert.True(conn.ContainsKey("community_uid"));
+        Assert.Equal("1.3.0", metadata["version"]);
+        Assert.Equal("anids-flow-sensor", product["vendor_name"]);
+        Assert.Equal(0, conn["direction_id"]);
+        Assert.False(conn.ContainsKey("community_uid"));
         Assert.False(conn.ContainsKey("direction"));
+        Assert.False(ocsf.ContainsKey("anids_extension"));
+        Assert.NotNull(ext["community_uid"]);
         Assert.Equal("initiator_to_responder", ext["direction"]);
     }
 
@@ -93,13 +100,20 @@ public sealed class OcsfFixesTests
         var ocsfTls = OcsfMapper.ToOcsfRecord(tlsEv);
         Assert.Equal(1, ocsfTls["severity_id"]);
         var tlsObj = (Dictionary<string, object?>)ocsfTls["tls"]!;
+        var tlsUnmapped = (Dictionary<string, object?>)((Dictionary<string, object?>)ocsfTls["unmapped"]!)["tls"]!;
         Assert.Equal("example.com", tlsObj["sni"]);
         Assert.Equal("TLS 1.3", tlsObj["version"]);
+        Assert.False(tlsObj.ContainsKey("alpn"));
+        Assert.False(tlsObj.ContainsKey("ja4"));
+        Assert.False(tlsObj.ContainsKey("resumed"));
+        Assert.Equal("h2", tlsUnmapped["alpn"]);
+        Assert.Equal("ja4val", tlsUnmapped["ja4"]);
 
         var ocsfHealth = OcsfMapper.ToOcsfRecord(healthEv);
         Assert.Equal("degraded", ocsfHealth["status"]);
         Assert.Equal(3, ocsfHealth["severity_id"]);
-        var healthExt = (Dictionary<string, object?>)((Dictionary<string, object?>)ocsfHealth["anids_extension"]!)["sensor_health"]!;
+        var healthUnmapped = (Dictionary<string, object?>)ocsfHealth["unmapped"]!;
+        var healthExt = (Dictionary<string, object?>)((Dictionary<string, object?>)healthUnmapped["anids_extension"]!)["sensor_health"]!;
         Assert.Equal(5L, healthExt["capture_drops"]);
     }
 }

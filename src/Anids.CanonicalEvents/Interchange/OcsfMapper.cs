@@ -4,9 +4,10 @@ using Anids.CanonicalEvents.Contracts;
 namespace Anids.CanonicalEvents.Interchange;
 
 /// <summary>
-/// Maps CanonicalEvent to OCSF (ContractVersions.OcsfVersion). Only standard OCSF semantics go into
-/// standard fields; A-NIDS-specific facts (initiator direction, lifecycle, quality, raw reference)
-/// stay in the explicit "anids_extension" object.
+/// Maps CanonicalEvent to OCSF v1.3.0 (ContractVersions.OcsfVersion). Only standard OCSF 1.3.0
+/// attributes go into standard objects; A-NIDS-specific facts (initiator direction, community ID,
+/// lifecycle, quality, unsupported TLS extensions, raw reference) are preserved under the standard
+/// OCSF "unmapped" object.
 /// </summary>
 public static class OcsfMapper
 {
@@ -22,20 +23,30 @@ public static class OcsfMapper
         var connectionInfo = new Dictionary<string, object?>
         {
             ["protocol_name"] = ev.Network.IpProtocol,
-            ["community_uid"] = ev.Correlation.CommunityId   // not "uid": community id is a correlation aid, not a connection identity
+            ["direction_id"] = 0 // OCSF 1.3.0 Unknown: canonical initiator/responder != OCSF inbound/outbound
         };
 
         var extension = new Dictionary<string, object?>
         {
             ["canonical_schema_version"] = ev.SchemaVersion,
             ["event_type"] = ev.EventType.ToString(),
-            ["direction"] = ev.Network.Direction.ToString(),   // initiator/responder is not OCSF inbound/outbound
+            ["community_uid"] = ev.Correlation.CommunityId,
+            ["direction"] = ev.Network.Direction.ToString(),
             ["initiator_known"] = ev.Network.InitiatorKnown,
             ["capture_degraded"] = ev.Quality.CaptureDegraded,
             ["missing_reasons"] = ev.Quality.MissingReasons,
             ["raw_record_ref"] = ev.RawRecordRef,
             ["raw_record_hash"] = ev.RawRecordHash
         };
+
+        var unmapped = new Dictionary<string, object?>
+        {
+            ["anids_extension"] = extension
+        };
+
+        var vendorName = string.IsNullOrWhiteSpace(ev.Source.SensorProduct)
+            ? "Unknown"
+            : ev.Source.SensorProduct;
 
         var record = new Dictionary<string, object?>
         {
@@ -45,6 +56,7 @@ public static class OcsfMapper
                 ["product"] = new Dictionary<string, object?>
                 {
                     ["name"] = ev.Source.SensorProduct,
+                    ["vendor_name"] = vendorName,
                     ["version"] = ev.Source.SensorVersion
                 },
                 ["uid"] = ev.EventId,
@@ -57,7 +69,7 @@ public static class OcsfMapper
             ["type_uid"] = classUid * 100 + activityId,
             ["severity_id"] = severityId,
             ["time"] = ev.Time.EventTime.ToUnixTimeMilliseconds(),
-            ["anids_extension"] = extension
+            ["unmapped"] = unmapped
         };
 
         if (ev.Payload is SignatureAlertPayload alert)
@@ -132,11 +144,18 @@ public static class OcsfMapper
                 break;
 
             case TlsObservationPayload tls:
-                record["tls"] = new Dictionary<string, object?>
+                var tlsObj = new Dictionary<string, object?>
                 {
-                    ["version"] = tls.Version,
-                    ["sni"] = tls.Sni,
-                    ["cipher"] = tls.CipherSuite,
+                    ["version"] = string.IsNullOrWhiteSpace(tls.Version) ? "Unknown" : tls.Version
+                };
+                if (!string.IsNullOrWhiteSpace(tls.Sni))
+                    tlsObj["sni"] = tls.Sni;
+                if (!string.IsNullOrWhiteSpace(tls.CipherSuite))
+                    tlsObj["cipher"] = tls.CipherSuite;
+                record["tls"] = tlsObj;
+
+                unmapped["tls"] = new Dictionary<string, object?>
+                {
                     ["alpn"] = tls.Alpn,
                     ["ja4"] = tls.Ja4,
                     ["resumed"] = tls.Resumed

@@ -123,8 +123,7 @@ public static class EcsMapper
             case TlsObservationPayload tls:
                 var tlsClient = new Dictionary<string, object?>
                 {
-                    ["server_name"] = tls.Sni,
-                    ["ja4"] = tls.Ja4
+                    ["server_name"] = tls.Sni
                 };
                 doc["tls"] = new Dictionary<string, object?>
                 {
@@ -134,6 +133,8 @@ public static class EcsMapper
                     ["resumed"] = tls.Resumed,
                     ["client"] = tlsClient
                 };
+                if (!string.IsNullOrWhiteSpace(tls.Ja4))
+                    anids["tls_ja4"] = tls.Ja4;
                 network["protocol"] = "tls";
                 break;
 

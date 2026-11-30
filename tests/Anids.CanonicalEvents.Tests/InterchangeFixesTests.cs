@@ -84,9 +84,12 @@ public sealed class InterchangeFixesTests
 
         var ecsTls = EcsMapper.ToEcsDocument(tlsEv);
         var tlsObj = (Dictionary<string, object?>)ecsTls["tls"]!;
+        var tlsClientObj = (Dictionary<string, object?>)tlsObj["client"]!;
+        var tlsAnidsObj = (Dictionary<string, object?>)ecsTls["anids"]!;
         Assert.Equal("TLS 1.3", tlsObj["version"]);
-        Assert.Equal("example.com", ((Dictionary<string, object?>)tlsObj["client"]!)["server_name"]);
-        Assert.Equal("ja4val", ((Dictionary<string, object?>)tlsObj["client"]!)["ja4"]);
+        Assert.Equal("example.com", tlsClientObj["server_name"]);
+        Assert.False(tlsClientObj.ContainsKey("ja4"));
+        Assert.Equal("ja4val", tlsAnidsObj["tls_ja4"]);
         Assert.Equal("tls", ((Dictionary<string, object?>)ecsTls["network"]!)["protocol"]);
     }
 
