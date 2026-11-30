@@ -43,6 +43,54 @@ public sealed class InterchangeFixesTests
     }
 
     [Fact]
+    public void Ecs_MapsAlertRule_IntrusionDetectionCategory_DnsAndTlsPayloads()
+    {
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
+        var pipeline = new CanonicalNormalizationPipeline(
+            archive,
+            new IdempotentEventStore(),
+            [new SuricataEveAlertAdapter(), new DnsTransactionAdapter(), new TlsObservationAdapter()]);
+
+        var alertEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"event_type":"alert","timestamp":"2026-11-24T00:42:10Z","flow_id":100,"src_ip":"192.0.2.10","src_port":50001,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","app_proto":"tls","alert":{"signature_id":2024001,"signature":"ET MALWARE Test","category":"Trojan","severity":1,"rev":2}}""",
+            "s1", "b1", "suricata", "7.0", "sha256:abc", "span-a")).Event;
+        var dnsEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"_log_type":"dns","ts":1795478401.25,"uid":"u1","id.orig_h":"10.0.0.1","id.orig_p":1234,"id.resp_h":"8.8.8.8","id.resp_p":53,"proto":"udp","query":"example.com","qtype_name":"A","rcode_name":"NOERROR","answers":["93.184.216.34"],"trans_id":7}""",
+            "z1", "e1", "zeek", "6.0", "h", "p1")).Event;
+        var tlsEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"event_type":"tls","timestamp":"2026-11-24T00:00:02Z","flow_id":100,"src_ip":"10.0.0.1","src_port":5555,"dest_ip":"1.1.1.1","dest_port":443,"proto":"tcp","tls":{"version":"TLS 1.3","sni":"example.com","ja4":"ja4val","alpn":["h2"]}}""",
+            "s1", "e1", "suricata", "8.0", "h", "p1")).Event;
+
+        var ecsAlert = EcsMapper.ToEcsDocument(alertEv);
+        var eventObj = (Dictionary<string, object?>)ecsAlert["event"]!;
+        var observerObj = (Dictionary<string, object?>)ecsAlert["observer"]!;
+        var ruleObj = (Dictionary<string, object?>)ecsAlert["rule"]!;
+        var anidsObj = (Dictionary<string, object?>)ecsAlert["anids"]!;
+        Assert.Equal(["intrusion_detection"], (string[])eventObj["category"]!);
+        Assert.Equal("2024001", ruleObj["id"]);
+        Assert.Equal("ET MALWARE Test", ruleObj["name"]);
+        Assert.Equal("Trojan", ruleObj["category"]);
+        Assert.Equal("2", ruleObj["version"]);
+        Assert.False(observerObj.ContainsKey("ingress"));
+        Assert.Equal("span-a", anidsObj["observation_point"]);
+
+        var ecsDns = EcsMapper.ToEcsDocument(dnsEv);
+        var dnsObj = (Dictionary<string, object?>)ecsDns["dns"]!;
+        Assert.Equal("example.com", ((Dictionary<string, object?>)dnsObj["question"]!)["name"]);
+        Assert.Equal("NOERROR", dnsObj["response_code"]);
+        Assert.Single((Dictionary<string, object?>[])dnsObj["answers"]!);
+        Assert.Equal("dns", ((Dictionary<string, object?>)ecsDns["network"]!)["protocol"]);
+
+        var ecsTls = EcsMapper.ToEcsDocument(tlsEv);
+        var tlsObj = (Dictionary<string, object?>)ecsTls["tls"]!;
+        Assert.Equal("TLS 1.3", tlsObj["version"]);
+        Assert.Equal("example.com", ((Dictionary<string, object?>)tlsObj["client"]!)["server_name"]);
+        Assert.Equal("ja4val", ((Dictionary<string, object?>)tlsObj["client"]!)["ja4"]);
+        Assert.Equal("tls", ((Dictionary<string, object?>)ecsTls["network"]!)["protocol"]);
+    }
+
+    [Fact]
     public void Otel_KeepsSubMillisecondPrecision_AndSnakeCaseBody()
     {
         var otel = OpenTelemetryMapper.ToOtelLogRecord(Make(Base));
