@@ -26,8 +26,80 @@ public sealed class OcsfFixesTests
         Assert.Equal(4001, ocsf["class_uid"]);
         Assert.Equal(4, ocsf["category_uid"]);
         Assert.Equal(400106, ocsf["type_uid"]);
+        Assert.Equal(1, ocsf["severity_id"]);
+        Assert.Equal("1.3.0", ((Dictionary<string, object?>)ocsf["metadata"]!)["version"]);
         Assert.True(conn.ContainsKey("community_uid"));
         Assert.False(conn.ContainsKey("direction"));
         Assert.Equal("initiator_to_responder", ext["direction"]);
+    }
+
+    [Fact]
+    public void Ocsf_DetectionFinding_UsesUniqueFindingUid_AnalyticRuleId_AndEvidences()
+    {
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
+        var entry = archive.Append(
+            """{"event_type":"alert","timestamp":"2026-11-24T00:42:10Z","flow_id":100,"src_ip":"192.0.2.10","src_port":50001,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","alert":{"signature_id":2024001,"signature":"ET MALWARE Test","category":"A Network Trojan was detected","severity":1,"rev":3}}""",
+            "s1", "b1", "suricata", "7.0", "sha256:abc", "span-a");
+        var ev = new CanonicalNormalizationPipeline(archive, new IdempotentEventStore(), [new SuricataEveAlertAdapter()])
+            .ProcessArchiveEntry(entry).Event;
+
+        var ocsf = OcsfMapper.ToOcsfRecord(ev);
+        var findingInfo = (Dictionary<string, object?>)ocsf["finding_info"]!;
+        var analytic = (Dictionary<string, object?>)findingInfo["analytic"]!;
+        var evidences = (Dictionary<string, object?>[])ocsf["evidences"]!;
+
+        Assert.Equal(2004, ocsf["class_uid"]);
+        Assert.Equal(4, ocsf["severity_id"]);
+        Assert.Equal(ev.EventId, findingInfo["uid"]);
+        Assert.Equal("2024001", analytic["uid"]);
+        Assert.Equal("3", analytic["version"]);
+        Assert.False(ocsf.ContainsKey("src_endpoint"));
+        Assert.False(ocsf.ContainsKey("dst_endpoint"));
+        Assert.Single(evidences);
+        Assert.True(evidences[0].ContainsKey("src_endpoint"));
+        Assert.True(evidences[0].ContainsKey("dst_endpoint"));
+        Assert.True(evidences[0].ContainsKey("connection_info"));
+    }
+
+    [Fact]
+    public void Ocsf_MapsDnsTlsAndSensorHealthPayloads()
+    {
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
+        var pipeline = new CanonicalNormalizationPipeline(
+            archive,
+            new IdempotentEventStore(),
+            [new DnsTransactionAdapter(), new TlsObservationAdapter(), new SensorHealthAdapter()]);
+
+        var dnsEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"_log_type":"dns","ts":1795478401.25,"uid":"u1","id.orig_h":"10.0.0.1","id.orig_p":1234,"id.resp_h":"8.8.8.8","id.resp_p":53,"proto":"udp","query":"example.com","qtype_name":"A","rcode_name":"NOERROR","answers":["93.184.216.34"],"trans_id":7}""",
+            "z1", "e1", "zeek", "6.0", "h", "p1")).Event;
+        var tlsEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"event_type":"tls","timestamp":"2026-11-24T00:00:02Z","flow_id":100,"src_ip":"10.0.0.1","src_port":5555,"dest_ip":"1.1.1.1","dest_port":443,"proto":"tcp","tls":{"version":"TLS 1.3","sni":"example.com","ja4":"ja4val","alpn":["h2"]}}""",
+            "s1", "e1", "suricata", "8.0", "h", "p1")).Event;
+        var healthEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"event_type":"stats","timestamp":"2026-11-24T00:00:03Z","stats":{"capture":{"kernel_drops":5}}}""",
+            "s1", "e1", "suricata", "8.0", "h", "p1")).Event;
+
+        var ocsfDns = OcsfMapper.ToOcsfRecord(dnsEv);
+        Assert.Equal(4003, ocsfDns["class_uid"]);
+        Assert.Equal(400302, ocsfDns["type_uid"]);
+        Assert.Equal(1, ocsfDns["severity_id"]);
+        Assert.Equal("example.com", ((Dictionary<string, object?>)ocsfDns["query"]!)["hostname"]);
+        Assert.Equal("NOERROR", ocsfDns["rcode"]);
+        Assert.Single((Dictionary<string, object?>[])ocsfDns["answers"]!);
+
+        var ocsfTls = OcsfMapper.ToOcsfRecord(tlsEv);
+        Assert.Equal(1, ocsfTls["severity_id"]);
+        var tlsObj = (Dictionary<string, object?>)ocsfTls["tls"]!;
+        Assert.Equal("example.com", tlsObj["sni"]);
+        Assert.Equal("TLS 1.3", tlsObj["version"]);
+
+        var ocsfHealth = OcsfMapper.ToOcsfRecord(healthEv);
+        Assert.Equal("degraded", ocsfHealth["status"]);
+        Assert.Equal(3, ocsfHealth["severity_id"]);
+        var healthExt = (Dictionary<string, object?>)((Dictionary<string, object?>)ocsfHealth["anids_extension"]!)["sensor_health"]!;
+        Assert.Equal(5L, healthExt["capture_drops"]);
     }
 }

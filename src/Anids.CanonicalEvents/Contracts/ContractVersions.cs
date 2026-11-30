@@ -10,7 +10,7 @@ public static class ContractVersions
     public const string CanonicalSchemaVersion = "1.2.0";
     public const string FeatureSchemaVersion = "1.0.0";
     public const string FeatureCodeVersion = "0.2.0";
-    public const string OcsfVersion = "1.10.0";
+    public const string OcsfVersion = "1.3.0";
     public const string EcsVersion = "8.11.0";
     public const string OpenTelemetryLogVersion = "1.0.0";
 }

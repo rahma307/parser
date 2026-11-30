@@ -1,73 +1,4 @@
-//using Anids.CanonicalEvents.Contracts;
-
-//namespace Anids.CanonicalEvents.Interchange;
-
-//public static class OcsfMapper
-//{
-//    public static Dictionary<string, object?> ToOcsfRecord(CanonicalEvent ev)
-//    {
-//        var isAlert = ev.EventType == EventType.signature_alert;
-//        var classUid = isAlert ? 2004 : 4001;
-//        var className = isAlert ? "Detection Finding" : "Network Activity";
-
-//        var record = new Dictionary<string, object?>
-//        {
-//            ["metadata"] = new Dictionary<string, object?>
-//            {
-//                ["version"] = ContractVersions.OcsfVersion,
-//                ["product"] = new Dictionary<string, object?>
-//                {
-//                    ["name"] = ev.Source.SensorProduct,
-//                    ["version"] = ev.Source.SensorVersion
-//                },
-//                ["uid"] = ev.EventId,
-//                ["original_time"] = ev.Time.EventTime.ToString("O")
-//            },
-//            ["class_uid"] = classUid,
-//            ["class_name"] = className,
-//            ["time"] = ev.Time.EventTime.ToUnixTimeMilliseconds(),
-//            ["src_endpoint"] = new Dictionary<string, object?> { ["ip"] = ev.Network.SrcIp, ["port"] = ev.Network.SrcPort },
-//            ["dst_endpoint"] = new Dictionary<string, object?> { ["ip"] = ev.Network.DstIp, ["port"] = ev.Network.DstPort },
-//            ["connection_info"] = new Dictionary<string, object?>
-//            {
-//                ["protocol_name"] = ev.Network.IpProtocol,
-//                ["uid"] = ev.Correlation.CommunityId,
-//                ["direction"] = ev.Network.Direction.ToString()
-//            },
-//            ["anids_extension"] = new Dictionary<string, object?>
-//            {
-//                ["canonical_schema_version"] = ev.SchemaVersion,
-//                ["event_type"] = ev.EventType.ToString(),
-//                ["capture_degraded"] = ev.Quality.CaptureDegraded,
-//                ["missing_reasons"] = ev.Quality.MissingReasons,
-//                ["raw_record_ref"] = ev.RawRecordRef,
-//                ["raw_record_hash"] = ev.RawRecordHash
-//            }
-//        };
-
-//        if (ev.Payload is SignatureAlertPayload alert)
-//        {
-//            record["finding_info"] = new Dictionary<string, object?>
-//            {
-//                ["uid"] = alert.SignatureId?.ToString(),
-//                ["title"] = alert.Signature,
-//                ["types"] = new[] { alert.Category }
-//            };
-//            record["severity_id"] = alert.Severity;
-//        }
-//        if (ev.Payload is FlowSnapshotPayload snap)
-//        {
-//            var ext = (Dictionary<string, object?>)record["anids_extension"]!;
-//            ext["flow_stage"] = snap.Stage.ToString();
-//            ext["checkpoint_name"] = snap.CheckpointName;
-//            ext["snapshot_sequence"] = snap.SnapshotSequence;
-//            ext["is_final"] = snap.IsFinal;
-//        }
-
-//        return record;
-//    }
-//}
-
+using System.Globalization;
 using Anids.CanonicalEvents.Contracts;
 
 namespace Anids.CanonicalEvents.Interchange;
@@ -81,11 +12,30 @@ public static class OcsfMapper
 {
     public static Dictionary<string, object?> ToOcsfRecord(CanonicalEvent ev)
     {
-        var isAlert = ev.EventType == EventType.signature_alert;
-        var classUid = isAlert ? 2004 : 4001;
-        var categoryUid = isAlert ? 2 : 4;            // Findings : Network Activity
-        var activityId = isAlert ? 1 : ActivityForNetwork(ev.EventType); // Create : Traffic/Unknown
-        var className = isAlert ? "Detection Finding" : "Network Activity";
+        ArgumentNullException.ThrowIfNull(ev);
+
+        var (categoryUid, classUid, className, activityId) = ResolveClass(ev);
+        var severityId = ResolveSeverityId(ev);
+
+        var srcEndpoint = new Dictionary<string, object?> { ["ip"] = ev.Network.SrcIp, ["port"] = ev.Network.SrcPort };
+        var dstEndpoint = new Dictionary<string, object?> { ["ip"] = ev.Network.DstIp, ["port"] = ev.Network.DstPort };
+        var connectionInfo = new Dictionary<string, object?>
+        {
+            ["protocol_name"] = ev.Network.IpProtocol,
+            ["community_uid"] = ev.Correlation.CommunityId   // not "uid": community id is a correlation aid, not a connection identity
+        };
+
+        var extension = new Dictionary<string, object?>
+        {
+            ["canonical_schema_version"] = ev.SchemaVersion,
+            ["event_type"] = ev.EventType.ToString(),
+            ["direction"] = ev.Network.Direction.ToString(),   // initiator/responder is not OCSF inbound/outbound
+            ["initiator_known"] = ev.Network.InitiatorKnown,
+            ["capture_degraded"] = ev.Quality.CaptureDegraded,
+            ["missing_reasons"] = ev.Quality.MissingReasons,
+            ["raw_record_ref"] = ev.RawRecordRef,
+            ["raw_record_hash"] = ev.RawRecordHash
+        };
 
         var record = new Dictionary<string, object?>
         {
@@ -105,53 +55,134 @@ public static class OcsfMapper
             ["class_name"] = className,
             ["activity_id"] = activityId,
             ["type_uid"] = classUid * 100 + activityId,
+            ["severity_id"] = severityId,
             ["time"] = ev.Time.EventTime.ToUnixTimeMilliseconds(),
-            ["src_endpoint"] = new Dictionary<string, object?> { ["ip"] = ev.Network.SrcIp, ["port"] = ev.Network.SrcPort },
-            ["dst_endpoint"] = new Dictionary<string, object?> { ["ip"] = ev.Network.DstIp, ["port"] = ev.Network.DstPort },
-            ["connection_info"] = new Dictionary<string, object?>
-            {
-                ["protocol_name"] = ev.Network.IpProtocol,
-                ["community_uid"] = ev.Correlation.CommunityId   // not "uid": community id is a correlation aid, not a connection identity
-            },
-            ["anids_extension"] = new Dictionary<string, object?>
-            {
-                ["canonical_schema_version"] = ev.SchemaVersion,
-                ["event_type"] = ev.EventType.ToString(),
-                ["direction"] = ev.Network.Direction.ToString(),   // initiator/responder is not OCSF inbound/outbound
-                ["initiator_known"] = ev.Network.InitiatorKnown,
-                ["capture_degraded"] = ev.Quality.CaptureDegraded,
-                ["missing_reasons"] = ev.Quality.MissingReasons,
-                ["raw_record_ref"] = ev.RawRecordRef,
-                ["raw_record_hash"] = ev.RawRecordHash
-            }
+            ["anids_extension"] = extension
         };
 
         if (ev.Payload is SignatureAlertPayload alert)
         {
+            var analytic = new Dictionary<string, object?>
+            {
+                ["uid"] = alert.SignatureId?.ToString(CultureInfo.InvariantCulture),
+                ["name"] = alert.Signature,
+                ["type_id"] = 1 // Rule
+            };
+            if (alert.Revision.HasValue)
+                analytic["version"] = alert.Revision.Value.ToString(CultureInfo.InvariantCulture);
+
             record["finding_info"] = new Dictionary<string, object?>
             {
-                ["uid"] = alert.SignatureId?.ToString(),
+                ["uid"] = ev.EventId,
                 ["title"] = alert.Signature,
-                ["types"] = alert.Category is null ? Array.Empty<string>() : new[] { alert.Category }
+                ["types"] = alert.Category is null ? Array.Empty<string>() : new[] { alert.Category },
+                ["analytic"] = analytic
             };
-            // Suricata severity: 1 = highest. OCSF severity_id: 1 = Informational ... 4 = High, 5 = Critical.
-            record["severity_id"] = MapSuricataSeverity(alert.Severity);
-            ((Dictionary<string, object?>)record["anids_extension"]!)["native_severity"] = alert.Severity;
+            record["evidences"] = new[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["src_endpoint"] = srcEndpoint,
+                    ["dst_endpoint"] = dstEndpoint,
+                    ["connection_info"] = connectionInfo
+                }
+            };
+            extension["native_severity"] = alert.Severity;
         }
-        if (ev.Payload is FlowSnapshotPayload snap)
+        else
         {
-            var ext = (Dictionary<string, object?>)record["anids_extension"]!;
-            ext["flow_stage"] = snap.Stage.ToString();
-            ext["checkpoint_name"] = snap.CheckpointName;
-            ext["snapshot_sequence"] = snap.SnapshotSequence;
-            ext["is_final"] = snap.IsFinal;
+            record["src_endpoint"] = srcEndpoint;
+            record["dst_endpoint"] = dstEndpoint;
+            record["connection_info"] = connectionInfo;
+        }
+
+        switch (ev.Payload)
+        {
+            case FlowSnapshotPayload snap:
+                extension["flow_stage"] = snap.Stage.ToString();
+                extension["checkpoint_name"] = snap.CheckpointName;
+                extension["snapshot_sequence"] = snap.SnapshotSequence;
+                extension["is_final"] = snap.IsFinal;
+                break;
+
+            case DnsTransactionPayload dns:
+                record["query"] = new Dictionary<string, object?>
+                {
+                    ["hostname"] = dns.QueryName,
+                    ["type"] = dns.QueryType
+                };
+                if (!string.IsNullOrWhiteSpace(dns.ResponseCode))
+                    record["rcode"] = dns.ResponseCode;
+                if (dns.AnswerDetails is { Count: > 0 })
+                {
+                    record["answers"] = dns.AnswerDetails.Select(a => new Dictionary<string, object?>
+                    {
+                        ["rdata"] = a.Data,
+                        ["type"] = a.RecordType,
+                        ["ttl"] = a.Ttl
+                    }).ToArray();
+                }
+                else if (dns.Answers is { Count: > 0 })
+                {
+                    record["answers"] = dns.Answers.Select(rdata => new Dictionary<string, object?>
+                    {
+                        ["rdata"] = rdata
+                    }).ToArray();
+                }
+                break;
+
+            case TlsObservationPayload tls:
+                record["tls"] = new Dictionary<string, object?>
+                {
+                    ["version"] = tls.Version,
+                    ["sni"] = tls.Sni,
+                    ["cipher"] = tls.CipherSuite,
+                    ["alpn"] = tls.Alpn,
+                    ["ja4"] = tls.Ja4,
+                    ["resumed"] = tls.Resumed
+                };
+                break;
+
+            case SensorHealthPayload health:
+                record["status"] = health.HealthState;
+                extension["sensor_health"] = new Dictionary<string, object?>
+                {
+                    ["health_state"] = health.HealthState,
+                    ["packets_dropped"] = health.PacketsDropped,
+                    ["capture_drops"] = health.CaptureDrops,
+                    ["queue_depth"] = health.QueueDepth,
+                    ["sensor_health_epoch"] = health.SensorHealthEpoch
+                };
+                break;
         }
 
         return record;
     }
 
-    private static int ActivityForNetwork(EventType type) =>
-        type is EventType.flow_snapshot or EventType.flow_summary ? 6 /* Traffic */ : 0 /* Unknown */;
+    private static (int CategoryUid, int ClassUid, string ClassName, int ActivityId) ResolveClass(CanonicalEvent ev) =>
+        ev.EventType switch
+        {
+            EventType.signature_alert => (2, 2004, "Detection Finding", 1), // Create
+            EventType.dns_transaction => (4, 4003, "DNS Activity", ev.Payload is DnsTransactionPayload dns &&
+                (!string.IsNullOrWhiteSpace(dns.ResponseCode) || dns.Answers.Count > 0 || dns.AnswerDetails is { Count: > 0 })
+                    ? 2 // Response
+                    : 1), // Query
+            EventType.flow_snapshot or EventType.flow_summary => (4, 4001, "Network Activity", 6), // Traffic
+            _ => (4, 4001, "Network Activity", 0) // Unknown
+        };
+
+    private static int ResolveSeverityId(CanonicalEvent ev) =>
+        ev.Payload switch
+        {
+            SignatureAlertPayload alert => MapSuricataSeverity(alert.Severity),
+            SensorHealthPayload health => health.HealthState switch
+            {
+                "degraded" => 3, // Medium
+                "healthy" => 1,  // Informational
+                _ => 0           // Unknown
+            },
+            _ => 1 // Informational
+        };
 
     private static int MapSuricataSeverity(int? severity) => severity switch
     {
