@@ -276,6 +276,18 @@ using Anids.CanonicalEvents.Contracts;
 
 namespace Anids.CanonicalEvents.Features;
 
+public enum FeatureEntityGrain
+{
+    /// <summary>Aggregates all flows and observations per source host within an observation domain.</summary>
+    Host = 0,
+
+    /// <summary>Tracks each flow strictly by its flow identity (CommunityId/Seed/Protocol or Sensor/Epoch/NativeFlowId), never falling back to host IP.</summary>
+    Flow = 1,
+
+    /// <summary>Aggregates traffic between canonicalized source/destination host pairs within an observation domain.</summary>
+    HostPair = 2
+}
+
 public sealed record StatefulFeatureEngineOptions
 {
     public TimeSpan WindowSize { get; init; } = TimeSpan.FromMinutes(5);
@@ -283,6 +295,7 @@ public sealed record StatefulFeatureEngineOptions
     public TimeSpan FlowOverlapTolerance { get; init; } = TimeSpan.FromSeconds(5);
     public TimeSpan BaselineHalfLife { get; init; } = TimeSpan.FromMinutes(15);
     public TimeSpan MaxFutureClockSkew { get; init; } = TimeSpan.FromMinutes(5);
+    public FeatureEntityGrain EntityGrain { get; init; } = FeatureEntityGrain.Host;
 }
 
 /// <summary>
@@ -306,6 +319,7 @@ public sealed class StatefulFeatureEngine
     private readonly TimeSpan _baselineHalfLife;
     private readonly TimeSpan _maxFutureClockSkew;
     private readonly TimeSpan _flowOverlapTolerance;
+    private readonly FeatureEntityGrain _entityGrain;
     private readonly TimeSpan _sweepInterval;
     private readonly Dictionary<string, List<CanonicalEvent>> _entityWindows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BaselineState> _baselines = new(StringComparer.Ordinal);
@@ -333,17 +347,22 @@ public sealed class StatefulFeatureEngine
         ArgumentOutOfRangeException.ThrowIfLessThan(options.FlowOverlapTolerance, TimeSpan.Zero, nameof(options.FlowOverlapTolerance));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.BaselineHalfLife, TimeSpan.Zero, nameof(options.BaselineHalfLife));
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxFutureClockSkew, TimeSpan.Zero, nameof(options.MaxFutureClockSkew));
+        if (!Enum.IsDefined(options.EntityGrain))
+            throw new ArgumentOutOfRangeException(nameof(options.EntityGrain), "Feature entity grain is undefined.");
 
         _windowSize = options.WindowSize;
         _baselineTtl = options.BaselineTtl;
         _flowOverlapTolerance = options.FlowOverlapTolerance;
         _baselineHalfLife = options.BaselineHalfLife;
         _maxFutureClockSkew = options.MaxFutureClockSkew;
+        _entityGrain = options.EntityGrain;
         _sweepInterval = TimeSpan.FromTicks(Math.Max(_windowSize.Ticks / 2, TimeSpan.TicksPerSecond));
     }
 
     /// <summary>Baseline mean of the entity processed most recently (kept for demo/back-compat).</summary>
     public double CurrentBaselineMeanBytes => _lastBaselineMeanBytes;
+
+    public FeatureEntityGrain EntityGrain => _entityGrain;
 
     public int ActiveEntityCount => _entityWindows.Count;
     public int BaselineCount => _baselines.Count;
@@ -364,8 +383,7 @@ public sealed class StatefulFeatureEngine
             _lastSweepUtc = effectiveClockUtc;
         }
 
-        var baseId = ev.Correlation.CommunityId ?? ev.Network.SrcIp ?? ev.EventId;
-        var entityKey = $"{baseId}|{ev.Correlation.ObservationDomain}";
+        var entityKey = ResolveEntityKey(ev, _entityGrain);
 
         if (!_entityWindows.TryGetValue(entityKey, out var windowEvents))
         {
@@ -454,6 +472,58 @@ public sealed class StatefulFeatureEngine
             entityKey, featureNames, unsupervisedVals, unsupervisedReasons, degraded);
 
         return (supervised, unsupervised);
+    }
+
+    private static string ResolveEntityKey(CanonicalEvent ev, FeatureEntityGrain grain)
+    {
+        var domain = ev.Correlation.ObservationDomain;
+
+        switch (grain)
+        {
+            case FeatureEntityGrain.Host:
+                return ResolveHostKey(ev, domain);
+
+            case FeatureEntityGrain.HostPair:
+                if (!string.IsNullOrWhiteSpace(ev.Network.SrcIp) && !string.IsNullOrWhiteSpace(ev.Network.DstIp))
+                {
+                    var a = ev.Network.SrcIp;
+                    var b = ev.Network.DstIp;
+                    return StringComparer.Ordinal.Compare(a, b) <= 0
+                        ? $"pair:{a}<->{b}|{domain}"
+                        : $"pair:{b}<->{a}|{domain}";
+                }
+                return ResolveHostKey(ev, domain);
+
+            case FeatureEntityGrain.Flow:
+                if (!string.IsNullOrWhiteSpace(ev.Correlation.CommunityId))
+                {
+                    return $"flow:{ev.Correlation.CommunityId}|seed-{ev.Correlation.CommunityIdSeed}|{ev.Network.IpProtocol.ToLowerInvariant()}|{domain}";
+                }
+
+                if (!string.IsNullOrWhiteSpace(ev.Correlation.NativeFlowId))
+                {
+                    return $"flow-native:{ev.Source.SensorId}|{ev.Source.SensorEpoch}|{ev.Correlation.NativeFlowId}|{domain}";
+                }
+
+                return $"event:{ev.EventId}|{domain}";
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(grain), grain, "Unsupported feature entity grain.");
+        }
+    }
+
+    private static string ResolveHostKey(CanonicalEvent ev, string domain)
+    {
+        if (!string.IsNullOrWhiteSpace(ev.Network.SrcIp))
+            return $"host:{ev.Network.SrcIp}|{domain}";
+
+        if (ev.Payload is EndpointSocketPayload ep && !string.IsNullOrWhiteSpace(ep.HostId))
+            return $"host-id:{ep.HostId}|{domain}";
+
+        if (!string.IsNullOrWhiteSpace(ev.Source.SensorId))
+            return $"sensor:{ev.Source.SensorId}|{domain}";
+
+        return $"event:{ev.EventId}|{domain}";
     }
 
     private sealed record FlowObservation(
