@@ -7,14 +7,38 @@ namespace Anids.CanonicalEvents.Interchange;
 /// Maps CanonicalEvent to OCSF v1.3.0 (ContractVersions.OcsfVersion). Only standard OCSF 1.3.0
 /// attributes go into standard objects; A-NIDS-specific facts (initiator direction, community ID,
 /// lifecycle, quality, unsupported TLS extensions, raw reference) are preserved under the standard
-/// OCSF "unmapped" object.
+/// OCSF "unmapped" object. Sensor health telemetry is excluded from OCSF Network Activity and
+/// remains available in Canonical, ECS, and OpenTelemetry exports.
 /// </summary>
 public static class OcsfMapper
 {
-    public static Dictionary<string, object?> ToOcsfRecord(CanonicalEvent ev)
+    public static bool TryToOcsfRecord(CanonicalEvent ev, out Dictionary<string, object?>? record)
     {
         ArgumentNullException.ThrowIfNull(ev);
 
+        if (ev.EventType == EventType.sensor_health || ev.Payload is SensorHealthPayload)
+        {
+            record = null;
+            return false;
+        }
+
+        record = BuildOcsfRecord(ev);
+        return true;
+    }
+
+    public static Dictionary<string, object?> ToOcsfRecord(CanonicalEvent ev)
+    {
+        if (!TryToOcsfRecord(ev, out var record) || record is null)
+        {
+            throw new NotSupportedException(
+                "sensor_health events are not mapped to OCSF Network Activity (4001); export them via Canonical, ECS, or OpenTelemetry.");
+        }
+
+        return record;
+    }
+
+    private static Dictionary<string, object?> BuildOcsfRecord(CanonicalEvent ev)
+    {
         var (categoryUid, classUid, className, activityId) = ResolveClass(ev);
         var severityId = ResolveSeverityId(ev);
 
@@ -115,6 +139,23 @@ public static class OcsfMapper
                 extension["checkpoint_name"] = snap.CheckpointName;
                 extension["snapshot_sequence"] = snap.SnapshotSequence;
                 extension["is_final"] = snap.IsFinal;
+                PopulateFlowTrafficAndTiming(
+                    record,
+                    ev.Network.Accounting,
+                    snap.FlowStartTime,
+                    snap.LastSeenTime,
+                    snap.LastSeenTime >= snap.FlowStartTime
+                        ? (snap.LastSeenTime - snap.FlowStartTime).TotalSeconds
+                        : null);
+                break;
+
+            case FlowSummaryPayload summary:
+                PopulateFlowTrafficAndTiming(
+                    record,
+                    ev.Network.Accounting,
+                    summary.FlowStartTime,
+                    summary.FlowEndTime,
+                    summary.DurationSeconds);
                 break;
 
             case DnsTransactionPayload dns:
@@ -161,21 +202,36 @@ public static class OcsfMapper
                     ["resumed"] = tls.Resumed
                 };
                 break;
-
-            case SensorHealthPayload health:
-                record["status"] = health.HealthState;
-                extension["sensor_health"] = new Dictionary<string, object?>
-                {
-                    ["health_state"] = health.HealthState,
-                    ["packets_dropped"] = health.PacketsDropped,
-                    ["capture_drops"] = health.CaptureDrops,
-                    ["queue_depth"] = health.QueueDepth,
-                    ["sensor_health_epoch"] = health.SensorHealthEpoch
-                };
-                break;
         }
 
         return record;
+    }
+
+    private static void PopulateFlowTrafficAndTiming(
+        Dictionary<string, object?> record,
+        NetworkAccounting acc,
+        DateTimeOffset? startUtc,
+        DateTimeOffset? endUtc,
+        double? durationSeconds)
+    {
+        var traffic = new Dictionary<string, object?>();
+        if (acc.Packets.HasValue)
+            traffic["packets"] = acc.Packets.Value;
+
+        // OCSF network_traffic.bytes represents total network bytes (L3 preferred, WireBytes fallback; never L4 payload alone).
+        var totalBytes = acc.L3Bytes ?? acc.WireBytes;
+        if (totalBytes.HasValue)
+            traffic["bytes"] = totalBytes.Value;
+
+        if (traffic.Count > 0)
+            record["traffic"] = traffic;
+
+        if (startUtc.HasValue)
+            record["start_time"] = startUtc.Value.ToUnixTimeMilliseconds();
+        if (endUtc.HasValue)
+            record["end_time"] = endUtc.Value.ToUnixTimeMilliseconds();
+        if (durationSeconds.HasValue && durationSeconds.Value >= 0)
+            record["duration"] = (long)Math.Round(durationSeconds.Value * 1000.0);
     }
 
     private static (int CategoryUid, int ClassUid, string ClassName, int ActivityId) ResolveClass(CanonicalEvent ev) =>
@@ -194,12 +250,6 @@ public static class OcsfMapper
         ev.Payload switch
         {
             SignatureAlertPayload alert => MapSuricataSeverity(alert.Severity),
-            SensorHealthPayload health => health.HealthState switch
-            {
-                "degraded" => 3, // Medium
-                "healthy" => 1,  // Informational
-                _ => 0           // Unknown
-            },
             _ => 1 // Informational
         };
 

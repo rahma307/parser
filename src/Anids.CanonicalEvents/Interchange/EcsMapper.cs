@@ -32,6 +32,9 @@ public static class EcsMapper
             ["id"] = ev.EventId,
             ["kind"] = ev.EventType == EventType.signature_alert ? "alert" : "event",
             ["category"] = ResolveEventCategories(ev.EventType),
+            ["type"] = ResolveEventTypes(ev.EventType),
+            ["action"] = ResolveEventAction(ev),
+            ["dataset"] = ResolveEventDataset(ev),
             ["created"] = ev.Time.ObservedTime.ToString("O"),
             ["ingested"] = ev.Time.IngestTime.ToString("O")
         };
@@ -179,7 +182,40 @@ public static class EcsMapper
         eventType switch
         {
             EventType.signature_alert => ["intrusion_detection"],
-            EventType.endpoint_socket => ["process"],
+            EventType.endpoint_socket => ["network", "process"],
             _ => ["network"]
         };
+
+    private static string[] ResolveEventTypes(EventType eventType) =>
+        eventType switch
+        {
+            EventType.flow_summary or EventType.flow_snapshot or EventType.endpoint_socket or EventType.dns_transaction or EventType.tls_observation => ["connection"],
+            EventType.signature_alert => ["indicator"],
+            EventType.sensor_health => ["info"],
+            _ => ["info"]
+        };
+
+    private static string ResolveEventAction(CanonicalEvent ev) =>
+        ev.Payload is EndpointSocketPayload ep && !string.IsNullOrWhiteSpace(ep.SocketAction)
+            ? ep.SocketAction
+            : ev.EventType.ToString();
+
+    private static string ResolveEventDataset(CanonicalEvent ev)
+    {
+        var product = string.IsNullOrWhiteSpace(ev.Source.SensorProduct)
+            ? "anids"
+            : ev.Source.SensorProduct.Trim().ToLowerInvariant();
+        var suffix = ev.EventType switch
+        {
+            EventType.flow_summary => product == "zeek" ? "conn" : "flow",
+            EventType.flow_snapshot => "flow_snapshot",
+            EventType.dns_transaction => "dns",
+            EventType.tls_observation => "tls",
+            EventType.signature_alert => "alert",
+            EventType.sensor_health => "stats",
+            EventType.endpoint_socket => "socket",
+            _ => ev.EventType.ToString()
+        };
+        return $"{product}.{suffix}";
+    }
 }

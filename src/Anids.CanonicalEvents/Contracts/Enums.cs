@@ -29,6 +29,8 @@ public enum MissingReason
     not_applicable,
     not_yet_available,
     not_observed,
+    source_omitted,
+    inconsistent_source,
     encrypted_or_hidden,
     truncated,
     parser_error,

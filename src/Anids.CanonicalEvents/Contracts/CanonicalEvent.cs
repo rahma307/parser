@@ -18,10 +18,18 @@ public sealed record SourceProvenance(
     string ObservationPoint
 );
 
+/// <summary>
+/// Distinct canonical timestamps:
+/// - <see cref="EventTime"/>: when the network/host activity occurred (sensor clock).
+/// - <see cref="ObservedTime"/>: sensor observation time when provided, otherwise <see cref="ArchivedTime"/>.
+/// - <see cref="IngestTime"/>: normalizer ingestion time (guaranteed &gt;= <see cref="ArchivedTime"/>).
+/// - <see cref="ArchivedTime"/>: Layer 1 archive append timestamp (<c>NativeArchiveEntry.ArchivedAtUtc</c>).
+/// </summary>
 public sealed record EventTimestamps(
     DateTimeOffset EventTime,
     DateTimeOffset ObservedTime,
-    DateTimeOffset IngestTime
+    DateTimeOffset IngestTime,
+    DateTimeOffset? ArchivedTime = null
 );
 
 public sealed record CorrelationMetadata(

@@ -48,8 +48,9 @@ public static class OpenTelemetryMapper
         return new Dictionary<string, object?>
         {
             ["SchemaVersion"] = ContractVersions.OpenTelemetryLogVersion,
+            ["EventName"] = $"anids.{ev.EventType}",
             ["Timestamp"] = ToUnixNanos(ev.Time.EventTime),
-            ["ObservedTimestamp"] = ToUnixNanos(ev.Time.ObservedTime),
+            ["ObservedTimestamp"] = ToUnixNanos(ev.Time.IngestTime),
             ["SeverityNumber"] = severityNumber,
             ["SeverityText"] = severityText,
             ["Resource"] = new Dictionary<string, object?>

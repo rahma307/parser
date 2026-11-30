@@ -36,7 +36,11 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
         var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
         var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
 
-        var hostId = root.GetProperty("host_id").GetString()!;
+        var rawHostId = JsonHelper.GetOptionalString(root, "host_id");
+        if (string.IsNullOrWhiteSpace(rawHostId))
+            throw new FormatException("Endpoint telemetry record is missing a non-empty 'host_id'.");
+
+        var hostId = rawHostId.Trim();
         var pid = root.GetProperty("pid").GetInt32();
         var procName = root.GetProperty("process_name").GetString()!;
         var srcIp = JsonHelper.GetOptionalString(root, "src_ip");
@@ -53,9 +57,10 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
             _ => (Direction.unknown, false)
         };
 
+        var observationPoint = $"host:{hostId}";
         var source = new SourceProvenance(
             entry.SensorId, entry.SensorEpoch, entry.SensorProduct,
-            entry.SensorVersion, entry.SensorConfigHash, entry.ObservationPoint);
+            entry.SensorVersion, entry.SensorConfigHash, observationPoint);
 
         var sourceRecordId = entry.NativeRecordId ?? $"{hostId}:pid-{pid}:{eventTime.ToUnixTimeMilliseconds()}";
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.endpoint_socket);
@@ -67,8 +72,8 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
             eventId,
             new EventIdentity(producerId, producerEpoch, sourceRecordId),
             source,
-            new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
-            new CorrelationMetadata(null, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
+            new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime(), entry.ArchivedAtUtc.ToUniversalTime()),
+            new CorrelationMetadata(null, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, observationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, direction, initiatorKnown, new NetworkAccounting(null, null, null, null)),
             new EndpointSocketPayload(hostId, pid, procName, JsonHelper.GetOptionalString(root, "process_path"), JsonHelper.GetOptionalString(root, "user_name"), action),
             new ObservationQuality(false, false, null, null, new Dictionary<string, MissingReason>

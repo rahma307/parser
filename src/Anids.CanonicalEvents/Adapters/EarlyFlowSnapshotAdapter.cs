@@ -49,7 +49,7 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
 
         var isFinal = JsonHelper.GetOptionalBool(root, "is_final") ?? false;
         var truncated = JsonHelper.GetOptionalBool(root, "truncated") ?? false;
-        var appProtocol = JsonHelper.GetOptionalString(root, "app_protocol");
+        var appProtocol = AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_protocol"));
 
         var checkpointName = JsonHelper.GetOptionalString(root, "stage") ?? "early_10_packets";
         var flowStage = ParseFlowStage(checkpointName, isFinal);

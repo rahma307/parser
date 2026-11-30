@@ -74,7 +74,7 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.unknown, false, new NetworkAccounting(null, null, null, null)),
-            new SignatureAlertPayload(sigId, JsonHelper.GetOptionalString(alertEl, "signature"), JsonHelper.GetOptionalString(alertEl, "category"), JsonHelper.GetOptionalInt(alertEl, "severity"), JsonHelper.GetOptionalInt(alertEl, "rev"), JsonHelper.GetOptionalString(root, "app_proto")),
+            new SignatureAlertPayload(sigId, JsonHelper.GetOptionalString(alertEl, "signature"), JsonHelper.GetOptionalString(alertEl, "category"), JsonHelper.GetOptionalInt(alertEl, "severity"), JsonHelper.GetOptionalInt(alertEl, "rev"), AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto"))),
             new ObservationQuality(false, false, null, null, new Dictionary<string, MissingReason>
             {
                 ["packets"] = MissingReason.not_applicable,

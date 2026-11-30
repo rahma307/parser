@@ -119,6 +119,12 @@ public sealed class CanonicalNormalizationPipeline
         var canonical = adapter.Normalize(
             entry, root, _producerId, _producerEpoch, _communityIdSeed, ingestTimeUtc ?? DateTimeOffset.UtcNow);
 
+        canonical = canonical with
+        {
+            Time = canonical.Time with { ArchivedTime = canonical.Time.ArchivedTime ?? entry.ArchivedAtUtc.ToUniversalTime() }
+        };
+        canonical = MissingReasonNormalizer.ApplySchemaDefaults(canonical);
+
         _validateEvent?.Invoke(canonical);
 
         return _store.Ingest(canonical);

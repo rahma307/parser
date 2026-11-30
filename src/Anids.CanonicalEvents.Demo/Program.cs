@@ -52,7 +52,6 @@ var pipeline = new CanonicalNormalizationPipeline(
     communityIdSeed: 0
 );
 
-var ingestTime = DateTimeOffset.UtcNow;
 var totalLinesRead = 0;
 var skippedBlankLines = 0;
 var appendErrors = 0;
@@ -89,7 +88,7 @@ foreach (var fileInput in inputFiles)
                 observationPoint: fileInput.ObservationPoint
             );
 
-            if (!pipeline.TryProcessArchiveEntry(entry, out var outcome, ingestTime))
+            if (!pipeline.TryProcessArchiveEntry(entry, out var outcome, DateTimeOffset.UtcNow))
             {
                 var latestQuarantine = pipeline.Quarantine[^1];
                 Console.WriteLine($"[QUARANTINE] Line {totalLinesRead} ({latestQuarantine.RawRecordRef}) => {latestQuarantine.ErrorType}: {latestQuarantine.Reason}");
@@ -174,7 +173,11 @@ if (allEvents.Count > 0)
     File.WriteAllText(Path.Combine(outputDir, "canonical-events-pretty.json"), "[\n" + string.Join(",\n", allEvents.Select(e => e.ToJson())) + "\n]");
     File.WriteAllLines(Path.Combine(outputDir, "ecs-events.ndjson"), allEvents.Select(e => JsonSerializer.Serialize(EcsMapper.ToEcsDocument(e))));
     File.WriteAllLines(Path.Combine(outputDir, "otel-events.ndjson"), allEvents.Select(e => JsonSerializer.Serialize(OpenTelemetryMapper.ToOtelLogRecord(e))));
-    File.WriteAllLines(Path.Combine(outputDir, "ocsf-events.ndjson"), allEvents.Select(e => JsonSerializer.Serialize(OcsfMapper.ToOcsfRecord(e))));
+    var ocsfLines = allEvents
+        .Select(e => OcsfMapper.TryToOcsfRecord(e, out var rec) ? JsonSerializer.Serialize(rec) : null)
+        .Where(line => line is not null)
+        .Cast<string>();
+    File.WriteAllLines(Path.Combine(outputDir, "ocsf-events.ndjson"), ocsfLines);
 
     Console.WriteLine($"\n[EXPORTED] Saved {allEvents.Count} normalized events to: {outputDir}");
 }
@@ -182,7 +185,7 @@ if (allEvents.Count > 0)
 static string InferSensorProduct(string filePath)
 {
     var nameWithoutExt = Path.GetFileNameWithoutExtension(filePath).ToLowerInvariant();
-    var tokens = nameWithoutExt.Split(['-', '_', '.', ' '], StringSplitOptions.RemoveEmptyEntries);
+    var tokens = nameWithoutExt.Split(new[] { '-', '_', '.', ' ' }, StringSplitOptions.RemoveEmptyEntries);
     if (tokens.Contains("zeek")) return "zeek";
     if (tokens.Contains("suricata") || tokens.Contains("eve")) return "suricata";
     if (tokens.Contains("endpoint") || tokens.Contains("edr")) return "endpoint-agent";
@@ -202,7 +205,7 @@ static List<SensorFileInput> CreateSampleSensorFiles(string dir)
     [
         """{"timestamp":"2026-11-24T00:42:10.400Z","flow_id":9876543210,"event_type":"tls","src_ip":"192.0.2.10","src_port":51432,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","tls":{"version":"TLS 1.3","sni":"example.org","alpn":"h2","ja4":"t13d1516h2_8daaf6152771_e5627efa2ab1"}}""",
         """{"timestamp":"2026-11-24T00:42:11.100Z","flow_id":9876543210,"event_type":"alert","src_ip":"192.0.2.10","src_port":51432,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","app_proto":"tls","alert":{"signature_id":2028000,"signature":"ET POLICY Suspicious TLS Handshake","category":"Potentially Bad Traffic","severity":2,"rev":1}}""",
-        """{"timestamp":"2026-11-24T00:42:12.000Z","flow_id":9876543210,"event_type":"flow","src_ip":"192.0.2.10","src_port":51432,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","app_proto":"tls","flow":{"pkts_toserver":14,"pkts_toclient":12,"bytes_toserver":1850,"bytes_toclient":4920,"age":1.8,"state":"established"}}""",
+        """{"timestamp":"2026-11-24T00:42:12.000Z","flow_id":9876543210,"event_type":"flow","src_ip":"192.0.2.10","src_port":51432,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","app_proto":"tls","flow":{"pkts_toserver":14,"pkts_toclient":12,"bytes_toserver":2296,"bytes_toclient":5408,"age":1.8,"state":"established"}}""",
         """{"timestamp":"2026-11-24T00:42:12.500Z","event_type":"stats","stats":{"uptime":120,"capture":{"kernel_packets":15420,"kernel_drops":0}}}"""
     ]);
 

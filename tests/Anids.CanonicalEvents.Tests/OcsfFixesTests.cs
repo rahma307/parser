@@ -109,11 +109,9 @@ public sealed class OcsfFixesTests
         Assert.Equal("h2", tlsUnmapped["alpn"]);
         Assert.Equal("ja4val", tlsUnmapped["ja4"]);
 
-        var ocsfHealth = OcsfMapper.ToOcsfRecord(healthEv);
-        Assert.Equal("degraded", ocsfHealth["status"]);
-        Assert.Equal(3, ocsfHealth["severity_id"]);
-        var healthUnmapped = (Dictionary<string, object?>)ocsfHealth["unmapped"]!;
-        var healthExt = (Dictionary<string, object?>)((Dictionary<string, object?>)healthUnmapped["anids_extension"]!)["sensor_health"]!;
-        Assert.Equal(5L, healthExt["capture_drops"]);
+        var ocsfHealthMapped = OcsfMapper.TryToOcsfRecord(healthEv, out var ocsfHealth);
+        Assert.False(ocsfHealthMapped);
+        Assert.Null(ocsfHealth);
+        Assert.Throws<NotSupportedException>(() => OcsfMapper.ToOcsfRecord(healthEv));
     }
 }

@@ -167,7 +167,7 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(totalPkts, null, null, totalWireBytes)),
-            new FlowSummaryPayload(FlowStage.final, durationSeconds, flowState, null, true, JsonHelper.GetOptionalString(root, "app_proto"), flowStartTime, flowEndTime),
+            new FlowSummaryPayload(FlowStage.final, durationSeconds, flowState, null, true, AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto")), flowStartTime, flowEndTime),
             new ObservationQuality(false, false, null, null, missingReasons),
             entry.RawRecordRef,
             entry.RawRecordHash

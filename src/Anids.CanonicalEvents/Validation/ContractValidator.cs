@@ -62,6 +62,12 @@ public static class ContractValidator
         if (ev.Time.ObservedTime.ToUniversalTime() < ev.Time.EventTime.ToUniversalTime())
             throw new ContractValidationException("observed_time cannot be earlier than event_time.");
 
+        if (ev.Time.ArchivedTime.HasValue &&
+            ev.Time.IngestTime.ToUniversalTime() < ev.Time.ArchivedTime.Value.ToUniversalTime())
+        {
+            throw new ContractValidationException("ingest_time cannot be earlier than archived_time.");
+        }
+
         if (ev.Network.SrcPort is < 0 or > ushort.MaxValue ||
             ev.Network.DstPort is < 0 or > ushort.MaxValue)
         {
@@ -78,6 +84,19 @@ public static class ContractValidator
             ev.Quality.MissedBytes < 0)
         {
             throw new ContractValidationException("Network accounting and quality counters cannot be negative.");
+        }
+
+        var acc = ev.Network.Accounting;
+        if (!ev.Quality.Truncated)
+        {
+            if (acc.WireBytes.HasValue && acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: wire_bytes ({acc.WireBytes.Value}) cannot be less than l3_bytes ({acc.L3Bytes.Value}).");
+
+            if (acc.L3Bytes.HasValue && acc.L4PayloadBytes.HasValue && acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: l3_bytes ({acc.L3Bytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
+
+            if (acc.WireBytes.HasValue && acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: wire_bytes ({acc.WireBytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
         }
 
         ValidatePayloadMatchesEventType(ev);
