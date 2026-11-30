@@ -1,3 +1,4 @@
+using System.Globalization;
 using Anids.CanonicalEvents.Contracts;
 
 namespace Anids.CanonicalEvents.Correlation;
@@ -48,5 +49,5 @@ public static class EventCorrelator
     }
 
     private static string BuildKey(string cid, ushort seed, string domain, string proto, int windowIndex) =>
-        $"{cid}|seed-{seed}|{domain}|{proto}|win-{windowIndex}";
+        string.Create(CultureInfo.InvariantCulture, $"{cid}|seed-{seed}|{domain}|{proto}|win-{windowIndex}");
 }

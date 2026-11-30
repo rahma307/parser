@@ -324,7 +324,6 @@ public sealed class StatefulFeatureEngine
     private readonly Dictionary<string, List<CanonicalEvent>> _entityWindows = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BaselineState> _baselines = new(StringComparer.Ordinal);
     private DateTimeOffset _lastSweepUtc = DateTimeOffset.MinValue;
-    private double _lastBaselineMeanBytes;
 
     public StatefulFeatureEngine(
         TimeSpan? windowSize = null,
@@ -359,13 +358,24 @@ public sealed class StatefulFeatureEngine
         _sweepInterval = TimeSpan.FromTicks(Math.Max(_windowSize.Ticks / 2, TimeSpan.TicksPerSecond));
     }
 
-    /// <summary>Baseline mean of the entity processed most recently (kept for demo/back-compat).</summary>
-    public double CurrentBaselineMeanBytes => _lastBaselineMeanBytes;
-
     public FeatureEntityGrain EntityGrain => _entityGrain;
 
     public int ActiveEntityCount => _entityWindows.Count;
     public int BaselineCount => _baselines.Count;
+
+    /// <summary>Looks up the current EWMA byte baseline for a specific entity key without relying on global last-entity state.</summary>
+    public bool TryGetEntityBaselineMeanBytes(string entityKey, out double meanBytes)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(entityKey);
+        if (_baselines.TryGetValue(entityKey, out var state) && state.Samples > 0)
+        {
+            meanBytes = state.MeanBytes;
+            return true;
+        }
+
+        meanBytes = 0.0;
+        return false;
+    }
 
     public (SupervisedFeatureView Supervised, UnsupervisedFeatureView Unsupervised) UpdateAndExtract(CanonicalEvent ev)
     {
@@ -433,7 +443,6 @@ public sealed class StatefulFeatureEngine
                     baseline.LastUpdatedUtc = effectiveClockUtc;
             }
         }
-        _lastBaselineMeanBytes = baseline?.MeanBytes ?? 0.0;
 
         var alertCount = windowEvents.Count(e => e.EventType == EventType.signature_alert);
         var distinctTypes = windowEvents.Select(e => e.EventType).Distinct().Count();

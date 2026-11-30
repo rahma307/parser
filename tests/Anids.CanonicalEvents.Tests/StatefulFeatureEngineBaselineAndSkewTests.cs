@@ -44,14 +44,16 @@ public sealed class StatefulFeatureEngineBaselineAndSkewTests
         var t0 = new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero);
 
         // Establish a 1000-byte baseline across 50 historical samples spaced by 2 minutes (each in its own window).
+        string entityKey = string.Empty;
         for (var i = 0; i < 50; i++)
         {
             var ts = t0.AddMinutes(i * 2);
             var ev = MakeFlowEvent($"f-{i}", "1:cid-ewma", "192.0.2.10", 1000, ts, ts);
-            engine.UpdateAndExtract(ev);
+            entityKey = engine.UpdateAndExtract(ev).Supervised.EntityKey;
         }
 
-        Assert.InRange(engine.CurrentBaselineMeanBytes, 999.9, 1000.1);
+        Assert.True(engine.TryGetEntityBaselineMeanBytes(entityKey, out var baselineBeforeShift));
+        Assert.InRange(baselineBeforeShift, 999.9, 1000.1);
 
         // One exact half-life (10 minutes) after the last sample, traffic shifts to 3000 bytes.
         var lastTs = t0.AddMinutes(49 * 2);
@@ -64,7 +66,9 @@ public sealed class StatefulFeatureEngineBaselineAndSkewTests
         Assert.InRange(unsup.RawOrBaselineDeltaValues[0]!.Value, 1999.9, 2000.1);
 
         // Post-update EWMA baseline after 1 half-life must be halfway between 1000 and 3000 (= 2000).
-        Assert.InRange(engine.CurrentBaselineMeanBytes, 1999.0, 2001.0);
+        Assert.True(engine.TryGetEntityBaselineMeanBytes(entityKey, out var baselineAfterShift));
+        Assert.InRange(baselineAfterShift, 1999.0, 2001.0);
+        Assert.False(engine.TryGetEntityBaselineMeanBytes("host:nonexistent|dom-1", out _));
     }
 
     [Fact]
