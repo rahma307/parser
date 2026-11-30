@@ -94,12 +94,49 @@ public sealed class InterchangeFixesTests
     public void Otel_KeepsSubMillisecondPrecision_AndSnakeCaseBody()
     {
         var otel = OpenTelemetryMapper.ToOtelLogRecord(Make(Base));
+        var attrs = (Dictionary<string, object?>)otel["Attributes"]!;
 
         Assert.Equal(123_456_000L, (long)otel["Timestamp"]! % 1_000_000_000L);
+        Assert.Equal(Anids.CanonicalEvents.Contracts.ContractVersions.OpenTelemetryLogVersion, otel["SchemaVersion"]);
+        Assert.Equal(9, otel["SeverityNumber"]);
+        Assert.Equal("INFO", otel["SeverityText"]);
+        Assert.Equal("tcp", attrs["network.transport"]);
+        Assert.False(attrs.ContainsKey("network.protocol.name"));
 
         var body = (JsonElement)otel["Body"]!;
         Assert.Equal("flow_snapshot", body.GetProperty("payload_kind").GetString());
         Assert.True(body.TryGetProperty("snapshot_sequence", out _));
         Assert.False(body.TryGetProperty("SnapshotSequence", out _));
+    }
+
+    [Fact]
+    public void Otel_MapsAppProtocolToNetworkProtocolName_AndSeverityNumberForAlerts()
+    {
+        using var auth = new TestArchiveAuthContext();
+        var archive = auth.OpenSession(TestArchiveAuthContext.CreateMemoryStore(auth.Authenticator), ArchiveRole.Admin);
+        var pipeline = new CanonicalNormalizationPipeline(
+            archive,
+            new IdempotentEventStore(),
+            [new SuricataEveAlertAdapter(), new DnsTransactionAdapter()]);
+
+        var highAlert = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"event_type":"alert","timestamp":"2026-11-24T00:42:10Z","flow_id":100,"src_ip":"192.0.2.10","src_port":50001,"dest_ip":"198.51.100.20","dest_port":443,"proto":"TCP","app_proto":"tls","alert":{"signature_id":2024001,"signature":"High Alert","category":"Trojan","severity":1}}""",
+            "s1", "b1", "suricata", "7.0", "sha256:abc", "span-a")).Event;
+        var dnsEv = pipeline.ProcessArchiveEntry(archive.Append(
+            """{"_log_type":"dns","ts":1795478401.25,"uid":"u1","id.orig_h":"10.0.0.1","id.orig_p":1234,"id.resp_h":"8.8.8.8","id.resp_p":53,"proto":"udp","query":"example.com","qtype_name":"A","rcode_name":"NOERROR","trans_id":7}""",
+            "z1", "e1", "zeek", "6.0", "h", "p1")).Event;
+
+        var otelAlert = OpenTelemetryMapper.ToOtelLogRecord(highAlert);
+        var alertAttrs = (Dictionary<string, object?>)otelAlert["Attributes"]!;
+        Assert.Equal(17, otelAlert["SeverityNumber"]);
+        Assert.Equal("ERROR", otelAlert["SeverityText"]);
+        Assert.Equal("tcp", alertAttrs["network.transport"]);
+        Assert.Equal("tls", alertAttrs["network.protocol.name"]);
+
+        var otelDns = OpenTelemetryMapper.ToOtelLogRecord(dnsEv);
+        var dnsAttrs = (Dictionary<string, object?>)otelDns["Attributes"]!;
+        Assert.Equal(9, otelDns["SeverityNumber"]);
+        Assert.Equal("udp", dnsAttrs["network.transport"]);
+        Assert.Equal("dns", dnsAttrs["network.protocol.name"]);
     }
 }
