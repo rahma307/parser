@@ -33,23 +33,53 @@ public sealed class EventConflictException : Exception
 
 public sealed class IdempotentEventStore
 {
-    private readonly ConcurrentDictionary<string, CanonicalEvent> _eventsById = new(StringComparer.Ordinal);
+    public const int DefaultMaxEntries = 100_000;
+
+    private readonly object _lock = new();
+    private readonly int _maxEntries;
+    private readonly Dictionary<string, CanonicalEvent> _eventsById = new(StringComparer.Ordinal);
+    private readonly Queue<string> _insertionOrder = new();
     private long _duplicateRetriesDropped;
     private long _conflictsDetected;
+    private long _evictedCount;
 
-    public long DuplicateRetriesDropped => Interlocked.Read(ref _duplicateRetriesDropped);
+    public IdempotentEventStore(int maxEntries = DefaultMaxEntries)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxEntries, 0);
+        _maxEntries = maxEntries;
+    }
+
+    public int MaxEntries => _maxEntries;
+
+    public int Count
+    {
+        get { lock (_lock) return _eventsById.Count; }
+    }
+
+    public long DuplicateRetriesDropped
+    {
+        get { lock (_lock) return _duplicateRetriesDropped; }
+    }
 
     /// <summary>
     /// Total number of conflicting <see cref="Ingest"/> attempts (same EventId with a different RawRecordHash),
     /// rather than the count of distinct EventIds that experienced conflicts.
     /// </summary>
-    public long ConflictsDetected => Interlocked.Read(ref _conflictsDetected);
+    public long ConflictsDetected
+    {
+        get { lock (_lock) return _conflictsDetected; }
+    }
+
+    public long EvictedCount
+    {
+        get { lock (_lock) return _evictedCount; }
+    }
 
     public (bool Inserted, CanonicalEvent Event) Ingest(CanonicalEvent canonicalEvent)
     {
         ContractValidator.Validate(canonicalEvent);
 
-        while (true)
+        lock (_lock)
         {
             if (_eventsById.TryGetValue(canonicalEvent.EventId, out var existing))
             {
@@ -61,11 +91,11 @@ public sealed class IdempotentEventStore
 
                 if (string.Equals(existing.RawRecordHash, canonicalEvent.RawRecordHash, StringComparison.Ordinal))
                 {
-                    Interlocked.Increment(ref _duplicateRetriesDropped);
+                    _duplicateRetriesDropped++;
                     return (false, existing);
                 }
 
-                Interlocked.Increment(ref _conflictsDetected);
+                _conflictsDetected++;
                 throw new EventConflictException(
                     canonicalEvent.EventId,
                     existing.RawRecordHash,
@@ -74,11 +104,24 @@ public sealed class IdempotentEventStore
                     canonicalEvent.RawRecordRef);
             }
 
-            if (_eventsById.TryAdd(canonicalEvent.EventId, canonicalEvent))
-                return (true, canonicalEvent);
+            while (_eventsById.Count >= _maxEntries && _insertionOrder.Count > 0)
+            {
+                var oldestId = _insertionOrder.Dequeue();
+                if (_eventsById.Remove(oldestId))
+                    _evictedCount++;
+            }
+
+            _eventsById[canonicalEvent.EventId] = canonicalEvent;
+            _insertionOrder.Enqueue(canonicalEvent.EventId);
+            return (true, canonicalEvent);
         }
     }
 
-    public IReadOnlyList<CanonicalEvent> GetAll() =>
-        _eventsById.Values.OrderBy(e => e.Time.EventTime).ToList();
+    public IReadOnlyList<CanonicalEvent> GetAll()
+    {
+        lock (_lock)
+        {
+            return _eventsById.Values.OrderBy(e => e.Time.EventTime).ToList();
+        }
+    }
 }

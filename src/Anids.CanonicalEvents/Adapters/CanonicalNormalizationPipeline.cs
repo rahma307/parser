@@ -75,6 +75,8 @@ public sealed record QuarantinedRecord(
 
 public sealed class CanonicalNormalizationPipeline
 {
+    public const int DefaultMaxQuarantineRecords = 10_000;
+
     private readonly INativeArchive _archive;
     private readonly IdempotentEventStore _store;
     private readonly IReadOnlyList<ISensorAdapter> _adapters;
@@ -82,8 +84,12 @@ public sealed class CanonicalNormalizationPipeline
     private readonly string _producerEpoch;
     private readonly ushort _communityIdSeed;
     private readonly Action<CanonicalEvent>? _validateEvent;
-    private readonly List<QuarantinedRecord> _quarantine = new();
+    private readonly int _maxQuarantineRecords;
+    private readonly Action<QuarantinedRecord>? _onQuarantined;
+    private readonly Queue<QuarantinedRecord> _quarantine = new();
     private readonly object _quarantineLock = new();
+    private long _totalQuarantinedCount;
+    private long _quarantineDroppedCount;
 
     public CanonicalNormalizationPipeline(
         INativeArchive archive,
@@ -92,8 +98,12 @@ public sealed class CanonicalNormalizationPipeline
         string producerId = "anids-normalizer-01",
         string producerEpoch = "epoch-1",
         ushort communityIdSeed = 0,
-        Action<CanonicalEvent>? validateEvent = null)
+        Action<CanonicalEvent>? validateEvent = null,
+        int maxQuarantineRecords = DefaultMaxQuarantineRecords,
+        Action<QuarantinedRecord>? onQuarantined = null)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxQuarantineRecords);
+
         _archive = archive;
         _store = store;
         _adapters = adapters.ToList();
@@ -101,12 +111,26 @@ public sealed class CanonicalNormalizationPipeline
         _producerEpoch = producerEpoch;
         _communityIdSeed = communityIdSeed;
         _validateEvent = validateEvent;
+        _maxQuarantineRecords = maxQuarantineRecords;
+        _onQuarantined = onQuarantined;
     }
 
-    /// <summary>Records that failed parsing/validation during replay or TryProcess; never silently dropped.</summary>
+    /// <summary>Records that failed parsing/validation during replay or TryProcess; bounded in memory with optional external sink.</summary>
     public IReadOnlyList<QuarantinedRecord> Quarantine
     {
         get { lock (_quarantineLock) return _quarantine.ToList(); }
+    }
+
+    public int MaxQuarantineRecords => _maxQuarantineRecords;
+
+    public long TotalQuarantinedCount
+    {
+        get { lock (_quarantineLock) return _totalQuarantinedCount; }
+    }
+
+    public long QuarantineDroppedCount
+    {
+        get { lock (_quarantineLock) return _quarantineDroppedCount; }
     }
 
     /// <summary>Strict version: verifies content integrity and throws on any bad record.</summary>
@@ -233,10 +257,27 @@ public sealed class CanonicalNormalizationPipeline
 
     private void QuarantineRecord(NativeArchiveEntry entry, string errorType, string reason)
     {
+        var record = new QuarantinedRecord(
+            entry.RawRecordRef, entry.SensorProduct, errorType, reason, DateTimeOffset.UtcNow);
+
         lock (_quarantineLock)
         {
-            _quarantine.Add(new QuarantinedRecord(
-                entry.RawRecordRef, entry.SensorProduct, errorType, reason, DateTimeOffset.UtcNow));
+            _totalQuarantinedCount++;
+            if (_maxQuarantineRecords == 0)
+            {
+                _quarantineDroppedCount++;
+            }
+            else
+            {
+                if (_quarantine.Count >= _maxQuarantineRecords)
+                {
+                    _quarantine.Dequeue();
+                    _quarantineDroppedCount++;
+                }
+                _quarantine.Enqueue(record);
+            }
         }
+
+        _onQuarantined?.Invoke(record);
     }
 }
