@@ -26,6 +26,7 @@ public sealed class CanonicalNormalizationPipeline
     private readonly Action<CanonicalEvent>? _validateEvent;
     private readonly int _maxQuarantineRecords;
     private readonly Action<QuarantinedRecord>? _onQuarantined;
+    private readonly SensorHealthStateTracker _healthTracker = new();
     private readonly Queue<QuarantinedRecord> _quarantine = new();
     private readonly object _quarantineLock = new();
     private long _totalQuarantinedCount;
@@ -156,6 +157,7 @@ public sealed class CanonicalNormalizationPipeline
             Time = canonical.Time with { ArchivedTime = canonical.Time.ArchivedTime ?? archivedUtc },
             Quality = quality
         };
+        canonical = _healthTracker.Apply(canonical);
         canonical = MissingReasonNormalizer.ApplySchemaDefaults(canonical);
 
         _validateEvent?.Invoke(canonical);
