@@ -325,7 +325,12 @@ public sealed class ArchiveDurabilityTests
             Assert.Single(flushCalls);
             Assert.True(flushCalls[0]);
             Assert.True(readerAllowedDuringWrite);
-            Assert.NotNull(concurrentWriterError);
+            // On Windows, FileShare.Read enforces mandatory OS-level single-writer exclusion.
+            // On Linux/Unix, .NET maps FileShare.Read to POSIX advisory flock(LOCK_SH), which does not block a second writer.
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.NotNull(concurrentWriterError);
+            }
             Assert.True(file.VerifyChain().IsValid);
         }
         finally { Cleanup(path); }
