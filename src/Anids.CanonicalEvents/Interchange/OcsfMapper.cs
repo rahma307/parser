@@ -70,9 +70,7 @@ public static class OcsfMapper
             ["anids_extension"] = extension
         };
 
-        var vendorName = string.IsNullOrWhiteSpace(ev.Source.SensorProduct)
-            ? "Unknown"
-            : ev.Source.SensorProduct;
+        var vendorName = ResolveVendorName(ev.Source.SensorProduct);
 
         var record = new Dictionary<string, object?>
         {
@@ -262,4 +260,25 @@ public static class OcsfMapper
         3 => 2, // Low
         _ => 0  // Unknown
     };
+
+    private static string ResolveVendorName(string? sensorProduct)
+    {
+        if (string.IsNullOrWhiteSpace(sensorProduct))
+        {
+            return "A-NIDS";
+        }
+
+        var trimmed = sensorProduct.Trim();
+        if (trimmed.Equals("zeek", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Zeek";
+        }
+
+        if (trimmed.Equals("suricata", StringComparison.OrdinalIgnoreCase))
+        {
+            return "OISF";
+        }
+
+        return sensorProduct;
+    }
 }
