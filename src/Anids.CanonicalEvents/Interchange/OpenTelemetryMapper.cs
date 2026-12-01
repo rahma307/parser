@@ -38,9 +38,13 @@ public static class OpenTelemetryMapper
             ["destination.port"] = ev.Network.DstPort,
             ["anids.ingest_time"] = ev.Time.IngestTime.ToString("O"),
             ["anids.capture_degraded"] = ev.Quality.CaptureDegraded,
+            ["anids.clock_skew_adjusted"] = ev.Quality.ClockSkewAdjusted,
             ["anids.raw_record_ref"] = ev.RawRecordRef,
             ["anids.raw_record_hash"] = ev.RawRecordHash
         };
+
+        if (ev.Quality.ClockSkewMilliseconds.HasValue)
+            attributes["anids.clock_skew_ms"] = ev.Quality.ClockSkewMilliseconds.Value;
 
         if (!string.IsNullOrWhiteSpace(appProtocol))
             attributes["network.protocol.name"] = appProtocol;

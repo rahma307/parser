@@ -26,10 +26,18 @@ public sealed class ZeekConnAdapter : ISensorAdapter
 
         if (root.TryGetProperty("query", out _) ||
             root.TryGetProperty("trans_id", out _) ||
+            root.TryGetProperty("qtype_name", out _) ||
+            root.TryGetProperty("rcode_name", out _) ||
             root.TryGetProperty("server_name", out _) ||
             root.TryGetProperty("ssl_history", out _) ||
+            root.TryGetProperty("cipher", out _) ||
+            root.TryGetProperty("established", out _) ||
+            root.TryGetProperty("next_protocol", out _) ||
             root.TryGetProperty("pkts_proc", out _) ||
-            root.TryGetProperty("pkts_dropped", out _))
+            root.TryGetProperty("pkts_dropped", out _) ||
+            root.TryGetProperty("pkts_link", out _) ||
+            root.TryGetProperty("pkt_lag", out _) ||
+            root.TryGetProperty("bytes_recv", out _))
         {
             return false;
         }
@@ -65,9 +73,9 @@ public sealed class ZeekConnAdapter : ISensorAdapter
     {
 
         var uid = root.GetProperty("uid").GetString()!;
-        var srcIp = root.GetProperty("id.orig_h").GetString();
+        var srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("id.orig_h").GetString(), "id.orig_h");
         var srcPort = JsonHelper.GetOptionalInt(root, "id.orig_p");
-        var dstIp = root.GetProperty("id.resp_h").GetString();
+        var dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("id.resp_h").GetString(), "id.resp_h");
         var dstPort = JsonHelper.GetOptionalInt(root, "id.resp_p");
         var proto = root.GetProperty("proto").GetString()!.ToLowerInvariant();
 
@@ -77,7 +85,7 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             ? SafeAddSeconds(flowStartTime, durationSeconds.Value)
             : null;
         var eventTime = flowEndTime ?? flowStartTime;
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
         var origBytes = JsonHelper.GetOptionalLong(root, "orig_bytes");
         var respBytes = JsonHelper.GetOptionalLong(root, "resp_bytes");
@@ -110,7 +118,7 @@ public sealed class ZeekConnAdapter : ISensorAdapter
         var sourceRecordId = !string.IsNullOrWhiteSpace(entry.NativeRecordId) ? entry.NativeRecordId : uid;
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.flow_summary);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.flow_summary,
@@ -121,10 +129,10 @@ public sealed class ZeekConnAdapter : ISensorAdapter
             new CorrelationMetadata(uid, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, direction, initiatorKnown, new NetworkAccounting(totalPkts, totalL3Bytes, totalL4Bytes, null)),
             new FlowSummaryPayload(FlowStage.final, durationSeconds, connState, history, true, AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "service")), flowStartTime, flowEndTime),
-            new ObservationQuality(missedBytes > 0, false, missedBytes, null, missingReasons),
+            new ObservationQuality(missedBytes > 0, false, missedBytes, null, missingReasons, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 
     private static (Direction Direction, bool InitiatorKnown) ResolveDirection(string? history, string? connState)

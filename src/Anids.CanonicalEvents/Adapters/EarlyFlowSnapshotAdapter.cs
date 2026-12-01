@@ -35,14 +35,14 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
 
         var nativeFlowId = root.GetProperty("native_flow_id").GetString()!;
         var seq = root.GetProperty("snapshot_sequence").GetInt32();
-        var srcIp = root.GetProperty("src_ip").GetString();
+        var srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("src_ip").GetString(), "src_ip");
         var srcPort = JsonHelper.GetOptionalInt(root, "src_port");
-        var dstIp = root.GetProperty("dst_ip").GetString();
+        var dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("dst_ip").GetString(), "dst_ip");
         var dstPort = JsonHelper.GetOptionalInt(root, "dst_port");
         var proto = root.GetProperty("ip_protocol").GetString()!.ToLowerInvariant();
 
         var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "event_time");
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
         var flowStartTime = JsonHelper.GetRequiredTimestampUtc(root, "flow_start_time");
         var lastSeenTime = JsonHelper.GetRequiredTimestampUtc(root, "last_seen_time");
         var snapshotTime = JsonHelper.GetOptionalTimestampUtc(root, "snapshot_time") ?? eventTime;
@@ -78,7 +78,7 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
                 ? parsedDir
                 : Direction.initiator_to_responder;
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.flow_snapshot,
@@ -94,10 +94,10 @@ public sealed class EarlyFlowSnapshotAdapter : ISensorAdapter
                     JsonHelper.GetOptionalLong(root, "l4_payload_bytes_seen"),
                     JsonHelper.GetOptionalLong(root, "wire_bytes_seen"))),
             new FlowSnapshotPayload(flowStage, checkpointName, seq, flowStartTime, lastSeenTime, snapshotTime, isFinal, appProtocol, sni, alpn, ja4),
-            new ObservationQuality(JsonHelper.GetOptionalBool(root, "capture_degraded") ?? false, truncated, JsonHelper.GetOptionalLong(root, "missed_bytes"), JsonHelper.GetOptionalString(root, "sensor_health_epoch"), missingReasons),
+            new ObservationQuality(JsonHelper.GetOptionalBool(root, "capture_degraded") ?? false, truncated, JsonHelper.GetOptionalLong(root, "missed_bytes"), JsonHelper.GetOptionalString(root, "sensor_health_epoch"), missingReasons, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 
     private static FlowStage ParseFlowStage(string checkpointName, bool isFinal) =>

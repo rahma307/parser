@@ -50,14 +50,13 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
     {
 
         var flowId = root.TryGetProperty("flow_id", out var fid) ? fid.ToString() : null;
-        var srcIp = root.GetProperty("src_ip").GetString();
+        var srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("src_ip").GetString(), "src_ip");
         var srcPort = JsonHelper.GetOptionalInt(root, "src_port");
-        var dstIp = root.GetProperty("dest_ip").GetString();
+        var dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("dest_ip").GetString(), "dest_ip");
         var dstPort = JsonHelper.GetOptionalInt(root, "dest_port");
         var proto = root.GetProperty("proto").GetString()!.ToLowerInvariant();
 
         var recordTimestamp = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
 
         long? totalPkts = null;
         long? totalWireBytes = null;
@@ -140,9 +139,7 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             durationSeconds = null;
         }
 
-        //var missingReasons = new Dictionary<string, MissingReason>();
-        //if (!totalPkts.HasValue) missingReasons["packets"] = MissingReason.not_observed;
-        //if (!totalL3Bytes.HasValue) missingReasons["l3_bytes"] = MissingReason.not_observed;
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
         var missingReasons = new Dictionary<string, MissingReason>();
         if (!totalPkts.HasValue) missingReasons["packets"] = MissingReason.not_observed;
@@ -154,10 +151,14 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             entry.SensorId, entry.SensorEpoch, entry.SensorProduct,
             entry.SensorVersion, entry.SensorConfigHash, entry.ObservationPoint);
 
-        var sourceRecordId = entry.NativeRecordId ?? flowId ?? $"suricata-flow:{eventTime.ToUnixTimeMilliseconds()}";
+        var sourceRecordId = !string.IsNullOrWhiteSpace(entry.NativeRecordId)
+            ? entry.NativeRecordId
+            : (!string.IsNullOrWhiteSpace(flowId)
+                ? flowId
+                : $"suricata-flow-v2:{eventTime.UtcTicks}:{entry.RawRecordHash}");
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.flow_summary);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.flow_summary,
@@ -168,10 +169,10 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(totalPkts, null, null, totalWireBytes)),
             new FlowSummaryPayload(FlowStage.final, durationSeconds, flowState, null, true, AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto")), flowStartTime, flowEndTime),
-            new ObservationQuality(false, false, null, null, missingReasons),
+            new ObservationQuality(false, false, null, null, missingReasons, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 
     private static DateTimeOffset? ReadStrictOptionalTimestampUtc(JsonElement obj, string name)

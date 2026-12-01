@@ -4,6 +4,12 @@ using Anids.CanonicalEvents.Layer1;
 
 namespace Anids.CanonicalEvents.Adapters;
 
+/// <summary>
+/// Low-level per-sensor transformation contract invoked by <see cref="CanonicalNormalizationPipeline"/>.
+/// Production callers must ingest through <see cref="CanonicalNormalizationPipeline"/> so archive integrity
+/// (<see cref="NativeArchiveEntry.VerifyIntegrity"/>), <c>Time.ArchivedTime</c>, contract validation, and
+/// idempotent storage are enforced uniformly.
+/// </summary>
 public interface ISensorAdapter
 {
     bool CanHandle(NativeArchiveEntry entry);

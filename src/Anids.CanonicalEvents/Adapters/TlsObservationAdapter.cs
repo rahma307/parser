@@ -28,10 +28,26 @@ public sealed class TlsObservationAdapter : ISensorAdapter
                        string.Equals(lt, "tls", StringComparison.OrdinalIgnoreCase);
             }
 
+            if (root.TryGetProperty("conn_state", out _) ||
+                root.TryGetProperty("orig_bytes", out _) ||
+                root.TryGetProperty("orig_pkts", out _) ||
+                root.TryGetProperty("orig_ip_bytes", out _) ||
+                root.TryGetProperty("missed_bytes", out _) ||
+                root.TryGetProperty("query", out _) ||
+                root.TryGetProperty("trans_id", out _) ||
+                root.TryGetProperty("qtype_name", out _) ||
+                root.TryGetProperty("rcode_name", out _) ||
+                root.TryGetProperty("pkts_proc", out _) ||
+                root.TryGetProperty("pkts_dropped", out _))
+            {
+                return false;
+            }
+
             return root.TryGetProperty("server_name", out _) ||
                    root.TryGetProperty("ssl_history", out _) ||
                    root.TryGetProperty("cipher", out _) ||
-                   root.TryGetProperty("established", out _);
+                   root.TryGetProperty("established", out _) ||
+                   root.TryGetProperty("next_protocol", out _);
         }
 
         if (string.Equals(entry.SensorProduct, "suricata", StringComparison.OrdinalIgnoreCase))
@@ -70,9 +86,9 @@ public sealed class TlsObservationAdapter : ISensorAdapter
         if (isZeek)
         {
             nativeFlowId = JsonHelper.GetOptionalString(root, "uid");
-            srcIp = JsonHelper.GetOptionalString(root, "id.orig_h");
+            srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "id.orig_h"), "id.orig_h");
             srcPort = JsonHelper.GetOptionalInt(root, "id.orig_p");
-            dstIp = JsonHelper.GetOptionalString(root, "id.resp_h");
+            dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "id.resp_h"), "id.resp_h");
             dstPort = JsonHelper.GetOptionalInt(root, "id.resp_p");
             proto = (JsonHelper.GetOptionalString(root, "proto") ?? "tcp").ToLowerInvariant();
             eventTime = JsonHelper.GetRequiredTimestampUtc(root, "ts");
@@ -90,9 +106,9 @@ public sealed class TlsObservationAdapter : ISensorAdapter
                 throw new FormatException("Suricata TLS event is missing a valid 'tls' object.");
 
             nativeFlowId = root.TryGetProperty("flow_id", out var fid) ? fid.ToString() : null;
-            srcIp = JsonHelper.GetOptionalString(root, "src_ip");
+            srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "src_ip"), "src_ip");
             srcPort = JsonHelper.GetOptionalInt(root, "src_port");
-            dstIp = JsonHelper.GetOptionalString(root, "dest_ip");
+            dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "dest_ip"), "dest_ip");
             dstPort = JsonHelper.GetOptionalInt(root, "dest_port");
             proto = (JsonHelper.GetOptionalString(root, "proto") ?? "tcp").ToLowerInvariant();
             eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
@@ -105,7 +121,7 @@ public sealed class TlsObservationAdapter : ISensorAdapter
             echDetected = DetectEch(tlsEl);
         }
 
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
         var missing = new Dictionary<string, MissingReason>();
         if (sni is null) missing["sni"] = echDetected ? MissingReason.encrypted_or_hidden : MissingReason.not_observed;
@@ -121,7 +137,7 @@ public sealed class TlsObservationAdapter : ISensorAdapter
             : $"{nativeFlowId ?? "tls"}:{entry.RawRecordHash}";
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.tls_observation);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.tls_observation,
@@ -132,10 +148,10 @@ public sealed class TlsObservationAdapter : ISensorAdapter
             new CorrelationMetadata(nativeFlowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(null, null, null, null)),
             new TlsObservationPayload(version, sni, alpn, ja4, cipher, resumed),
-            new ObservationQuality(false, false, null, null, missing),
+            new ObservationQuality(false, false, null, null, missing, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 
     private static string? NormalizeTlsVersion(string? raw)

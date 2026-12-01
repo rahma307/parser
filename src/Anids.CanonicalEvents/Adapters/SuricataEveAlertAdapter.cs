@@ -46,14 +46,18 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
 
         var flowId = root.TryGetProperty("flow_id", out var fid) ? fid.ToString() : null;
         var alertEl = root.GetProperty("alert");
+        var gid = JsonHelper.GetOptionalInt(alertEl, "gid");
         var sigId = JsonHelper.GetOptionalLong(alertEl, "signature_id");
+        var rev = JsonHelper.GetOptionalInt(alertEl, "rev");
+        var txId = JsonHelper.GetOptionalLong(root, "tx_id") ?? JsonHelper.GetOptionalLong(alertEl, "tx_id");
+        var pcapCnt = JsonHelper.GetOptionalLong(root, "pcap_cnt");
 
         var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
-        var srcIp = root.GetProperty("src_ip").GetString();
+        var srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("src_ip").GetString(), "src_ip");
         var srcPort = JsonHelper.GetOptionalInt(root, "src_port");
-        var dstIp = root.GetProperty("dest_ip").GetString();
+        var dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(root.GetProperty("dest_ip").GetString(), "dest_ip");
         var dstPort = JsonHelper.GetOptionalInt(root, "dest_port");
         var proto = root.GetProperty("proto").GetString()!.ToLowerInvariant();
 
@@ -61,10 +65,20 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
             entry.SensorId, entry.SensorEpoch, entry.SensorProduct,
             entry.SensorVersion, entry.SensorConfigHash, entry.ObservationPoint);
 
-        var sourceRecordId = entry.NativeRecordId ?? $"{flowId ?? "no-flow"}:{sigId ?? 0}:{eventTime.ToUnixTimeMilliseconds()}";
+        // Uses 100ns UtcTicks plus Suricata's native rule/packet/transaction discriminators (gid, rev, tx_id, pcap_cnt)
+        // so microsecond bursts and same-tick GRO/LRO packets stay distinct without breaking conflict detection
+        // or whitespace re-serialization stability. If all discriminators and 100ns UtcTicks match with differing
+        // payloads, IdempotentEventStore intentionally raises EventConflictException into Quarantine.
+        var gidPart = gid.HasValue && gid.Value != 1 ? $":g-{gid.Value}" : string.Empty;
+        var revPart = rev.HasValue ? $":r-{rev.Value}" : string.Empty;
+        var txPart = txId.HasValue ? $":tx-{txId.Value}" : string.Empty;
+        var pktPart = pcapCnt.HasValue ? $":pkt-{pcapCnt.Value}" : string.Empty;
+        var sourceRecordId = !string.IsNullOrWhiteSpace(entry.NativeRecordId)
+            ? entry.NativeRecordId
+            : $"{flowId ?? "no-flow"}{gidPart}:{sigId ?? 0}{revPart}{txPart}{pktPart}:{eventTime.UtcTicks}";
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.signature_alert);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.signature_alert,
@@ -74,14 +88,14 @@ public sealed class SuricataEveAlertAdapter : ISensorAdapter
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
             new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.unknown, false, new NetworkAccounting(null, null, null, null)),
-            new SignatureAlertPayload(sigId, JsonHelper.GetOptionalString(alertEl, "signature"), JsonHelper.GetOptionalString(alertEl, "category"), JsonHelper.GetOptionalInt(alertEl, "severity"), JsonHelper.GetOptionalInt(alertEl, "rev"), AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto"))),
+            new SignatureAlertPayload(sigId, JsonHelper.GetOptionalString(alertEl, "signature"), JsonHelper.GetOptionalString(alertEl, "category"), JsonHelper.GetOptionalInt(alertEl, "severity"), rev, AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto"))),
             new ObservationQuality(false, false, null, null, new Dictionary<string, MissingReason>
             {
                 ["packets"] = MissingReason.not_applicable,
                 ["l4_payload_bytes"] = MissingReason.not_applicable
-            }),
+            }, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 }

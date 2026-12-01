@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
 using Anids.CanonicalEvents.Correlation;
@@ -34,7 +35,7 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
     {
 
         var eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
         var rawHostId = JsonHelper.GetOptionalString(root, "host_id");
         if (string.IsNullOrWhiteSpace(rawHostId))
@@ -43,9 +44,9 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
         var hostId = rawHostId.Trim();
         var pid = root.GetProperty("pid").GetInt32();
         var procName = root.GetProperty("process_name").GetString()!;
-        var srcIp = JsonHelper.GetOptionalString(root, "src_ip");
+        var srcIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "src_ip"), "src_ip");
         var srcPort = JsonHelper.GetOptionalInt(root, "src_port");
-        var dstIp = JsonHelper.GetOptionalString(root, "dst_ip");
+        var dstIp = IpAddressNormalizer.NormalizeOptionalOrThrow(JsonHelper.GetOptionalString(root, "dst_ip"), "dst_ip");
         var dstPort = JsonHelper.GetOptionalInt(root, "dst_port");
         var proto = (JsonHelper.GetOptionalString(root, "ip_protocol") ?? "tcp").ToLowerInvariant();
         var action = JsonHelper.GetOptionalString(root, "socket_action") ?? "connect";
@@ -62,10 +63,15 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
             entry.SensorId, entry.SensorEpoch, entry.SensorProduct,
             entry.SensorVersion, entry.SensorConfigHash, observationPoint);
 
-        var sourceRecordId = entry.NativeRecordId ?? $"{hostId}:pid-{pid}:{eventTime.ToUnixTimeMilliseconds()}";
+        // Uses 100ns UtcTicks plus socket tuple discriminators (action, proto, canonical endpoints)
+        // so concurrent socket events from the same process in the same millisecond/tick stay distinct
+        // while preserving whitespace-independent conflict detection.
+        var sourceRecordId = !string.IsNullOrWhiteSpace(entry.NativeRecordId)
+            ? entry.NativeRecordId
+            : $"{hostId}:pid-{pid}:{action.ToLowerInvariant()}:{proto}:{srcIp ?? "-"}:{srcPort?.ToString(CultureInfo.InvariantCulture) ?? "-"}:{dstIp ?? "-"}:{dstPort?.ToString(CultureInfo.InvariantCulture) ?? "-"}:{eventTime.UtcTicks}";
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.endpoint_socket);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.endpoint_socket,
@@ -80,9 +86,9 @@ public sealed class EndpointTelemetryAdapter : ISensorAdapter
             {
                 ["packets"] = MissingReason.not_applicable,
                 ["l4_payload_bytes"] = MissingReason.not_applicable
-            }),
+            }, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 }

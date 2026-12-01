@@ -47,6 +47,8 @@ public static class EcsMapper
             ["direction"] = ev.Network.Direction.ToString(),
             ["initiator_known"] = ev.Network.InitiatorKnown,
             ["capture_degraded"] = ev.Quality.CaptureDegraded,
+            ["clock_skew_adjusted"] = ev.Quality.ClockSkewAdjusted,
+            ["clock_skew_ms"] = ev.Quality.ClockSkewMilliseconds,
             ["missing_reasons"] = ev.Quality.MissingReasons,
             ["raw_record_ref"] = ev.RawRecordRef,
             ["raw_record_hash"] = ev.RawRecordHash,

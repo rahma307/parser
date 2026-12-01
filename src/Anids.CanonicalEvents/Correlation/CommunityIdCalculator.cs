@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
+using Anids.CanonicalEvents.Adapters;
 
 namespace Anids.CanonicalEvents.Correlation;
 
@@ -42,7 +43,10 @@ public static class CommunityIdCalculator
         if (!TryResolveProtocol(ipProtocol, out var protoNum))
             return null;
 
-        if (!IPAddress.TryParse(srcIp, out var ipA) || !IPAddress.TryParse(dstIp, out var ipB))
+        if (!IpAddressNormalizer.TryNormalizeStrict(srcIp, out var normSrc) ||
+            !IpAddressNormalizer.TryNormalizeStrict(dstIp, out var normDst) ||
+            !IPAddress.TryParse(normSrc, out var ipA) ||
+            !IPAddress.TryParse(normDst, out var ipB))
             return null;
 
         if (ipA.AddressFamily != ipB.AddressFamily)

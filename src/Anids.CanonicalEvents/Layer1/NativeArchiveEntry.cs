@@ -30,7 +30,7 @@ public sealed record NativeArchiveEntry(
     [JsonIgnore]
     public bool IsChained => ChainHash is not null;
 
-    public JsonDocument ParsePayload() => JsonDocument.Parse(RawJson);
+    public JsonDocument ParsePayload() => StrictJsonPayloadParser.Parse(RawJson);
 
     public bool VerifyIntegrity()
     {

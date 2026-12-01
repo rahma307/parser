@@ -70,7 +70,7 @@ public sealed class SensorHealthAdapter : ISensorAdapter
 
         var eventTime = JsonHelper.GetOptionalTimestampUtc(root, "timestamp")
             ?? JsonHelper.GetRequiredTimestampUtc(root, "ts");
-        var observedTime = JsonHelper.GetOptionalTimestampUtc(root, "observed_time") ?? entry.ArchivedAtUtc.ToUniversalTime();
+        var (observedTime, skewAdjusted, skewMs) = ClockSkewNormalizer.ResolveObservedTime(root, entry, eventTime);
 
         var (pktsDropped, capDrops) = ExtractDropCounters(entry.SensorProduct, root);
         var queueDepth = ReadStrictOptionalNonNegativeDouble(root, "queue_depth");
@@ -96,7 +96,7 @@ public sealed class SensorHealthAdapter : ISensorAdapter
             : $"{entry.SensorId}:health:{entry.RawRecordHash}";
         var eventId = CanonicalEvent.BuildRetrySafeEventId(source, sourceRecordId, EventType.sensor_health);
 
-        return new CanonicalEvent(
+        return MissingReasonNormalizer.ApplySchemaDefaults(new CanonicalEvent(
             ContractVersions.CanonicalSchemaName,
             ContractVersions.CanonicalSchemaVersion,
             EventType.sensor_health,
@@ -107,20 +107,23 @@ public sealed class SensorHealthAdapter : ISensorAdapter
             new CorrelationMetadata(null, null, communityIdSeed, entry.ObservationPoint),
             new NetworkContext("none", null, null, null, null, Direction.unknown, false, new NetworkAccounting(null, null, null, null)),
             new SensorHealthPayload(state, pktsDropped, capDrops, queueDepth, healthEpoch),
-            new ObservationQuality(degraded, false, null, healthEpoch, missingReasons),
+            new ObservationQuality(degraded, false, null, healthEpoch, missingReasons, skewAdjusted, skewMs),
             entry.RawRecordRef,
             entry.RawRecordHash
-        );
+        ));
     }
 
     private static bool IsUntaggedZeekStats(JsonElement root)
     {
         if (root.TryGetProperty("uid", out _) ||
             root.TryGetProperty("id.orig_h", out _) ||
+            root.TryGetProperty("conn_state", out _) ||
             root.TryGetProperty("query", out _) ||
             root.TryGetProperty("trans_id", out _) ||
             root.TryGetProperty("server_name", out _) ||
-            root.TryGetProperty("ssl_history", out _))
+            root.TryGetProperty("ssl_history", out _) ||
+            root.TryGetProperty("cipher", out _) ||
+            root.TryGetProperty("established", out _))
         {
             return false;
         }

@@ -1,4 +1,5 @@
 using System.Globalization;
+using Anids.CanonicalEvents.Adapters;
 using Anids.CanonicalEvents.Contracts;
 
 namespace Anids.CanonicalEvents.Validation;
@@ -66,6 +67,20 @@ public static class ContractValidator
             ev.Time.IngestTime.ToUniversalTime() < ev.Time.ArchivedTime.Value.ToUniversalTime())
         {
             throw new ContractValidationException("ingest_time cannot be earlier than archived_time.");
+        }
+
+        if (ev.Network.SrcIp is not null &&
+            (!IpAddressNormalizer.TryNormalizeStrict(ev.Network.SrcIp, out var canonicalSrcIp) ||
+             !string.Equals(ev.Network.SrcIp, canonicalSrcIp, StringComparison.Ordinal)))
+        {
+            throw new ContractValidationException($"src_ip '{ev.Network.SrcIp}' is invalid or not in canonical RFC 5952 / dotted-decimal format.");
+        }
+
+        if (ev.Network.DstIp is not null &&
+            (!IpAddressNormalizer.TryNormalizeStrict(ev.Network.DstIp, out var canonicalDstIp) ||
+             !string.Equals(ev.Network.DstIp, canonicalDstIp, StringComparison.Ordinal)))
+        {
+            throw new ContractValidationException($"dst_ip '{ev.Network.DstIp}' is invalid or not in canonical RFC 5952 / dotted-decimal format.");
         }
 
         if (ev.Network.SrcPort is < 0 or > ushort.MaxValue ||

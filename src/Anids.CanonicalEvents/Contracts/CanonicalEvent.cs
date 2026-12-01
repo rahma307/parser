@@ -62,7 +62,9 @@ public sealed record ObservationQuality(
     bool Truncated,
     long? MissedBytes,
     string? SensorHealthEpoch,
-    IReadOnlyDictionary<string, MissingReason> MissingReasons
+    IReadOnlyDictionary<string, MissingReason> MissingReasons,
+    bool ClockSkewAdjusted = false,
+    double? ClockSkewMilliseconds = null
 );
 
 public sealed record CanonicalEvent(

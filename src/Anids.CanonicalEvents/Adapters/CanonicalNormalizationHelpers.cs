@@ -1,6 +1,149 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
 using Anids.CanonicalEvents.Contracts;
+using Anids.CanonicalEvents.Layer1;
 
 namespace Anids.CanonicalEvents.Adapters;
+
+/// <summary>
+/// Strict IPv4 and RFC 5952 IPv6 address validator and canonicalizer.
+/// Rejects non-dotted numeric IPv4 forms (e.g. "12345"), octal/leading-zero octets, and arbitrary strings;
+/// strips link-local IPv6 zone suffixes (%iface), collapses IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4,
+/// and emits compressed lowercase RFC 5952 IPv6 text so host entity keys never fragment.
+/// IMPORTANT: Output formatting is part of the deterministic EventId contract (e.g. EndpointTelemetryAdapter)
+/// and StatefulFeatureEngine entity keys; any future change to normalization rules requires an ID version bump.
+/// </summary>
+public static class IpAddressNormalizer
+{
+    public static bool TryNormalizeStrict(string? raw, out string? canonical)
+    {
+        canonical = null;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        var trimmed = raw.Trim();
+        if (trimmed.Contains(':'))
+        {
+            var addrPart = trimmed;
+            var percentIdx = trimmed.IndexOf('%');
+            if (percentIdx >= 0)
+            {
+                if (percentIdx == 0 || percentIdx == trimmed.Length - 1)
+                    return false;
+
+                var zone = trimmed[(percentIdx + 1)..];
+                if (zone.Contains('%') || zone.Any(char.IsWhiteSpace))
+                    return false;
+
+                addrPart = trimmed[..percentIdx];
+            }
+
+            if (!IPAddress.TryParse(addrPart, out var ipv6) || ipv6.AddressFamily != AddressFamily.InterNetworkV6)
+                return false;
+
+            if (ipv6.IsIPv4MappedToIPv6)
+            {
+                canonical = ipv6.MapToIPv4().ToString();
+                return true;
+            }
+
+            // Strip ScopeId on link-local addresses and format per RFC 5952 lowercase compressed notation.
+            var cleanV6 = new IPAddress(ipv6.GetAddressBytes());
+            canonical = cleanV6.ToString().ToLowerInvariant();
+            return true;
+        }
+
+        // Strict dotted-quad decimal IPv4 (rejects single-integer POSIX inet_aton like "12345" and octal leading zeros).
+        var parts = trimmed.Split('.');
+        if (parts.Length != 4)
+            return false;
+
+        Span<byte> octets = stackalloc byte[4];
+        for (var i = 0; i < 4; i++)
+        {
+            var part = parts[i];
+            if (part.Length is < 1 or > 3)
+                return false;
+
+            if (part.Length > 1 && part[0] == '0')
+                return false;
+
+            foreach (var ch in part)
+            {
+                if (ch is < '0' or > '9')
+                    return false;
+            }
+
+            if (!byte.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var b))
+                return false;
+
+            octets[i] = b;
+        }
+
+        canonical = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}");
+        return true;
+    }
+
+    public static string? NormalizeOptionalOrThrow(string? raw, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        if (!TryNormalizeStrict(raw, out var canonical))
+            throw new FormatException($"Invalid IP address in '{fieldName}': '{raw}'.");
+
+        return canonical;
+    }
+
+    public static string NormalizeRequiredOrThrow(string? raw, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new FormatException($"Required IP address '{fieldName}' is missing or empty.");
+
+        if (!TryNormalizeStrict(raw, out var canonical) || canonical is null)
+            throw new FormatException($"Invalid IP address in '{fieldName}': '{raw}'.");
+
+        return canonical;
+    }
+}
+
+/// <summary>
+/// Resolves canonical <c>ObservedTime</c> with bounded sensor clock-skew tolerance when a sensor omits
+/// explicit <c>observed_time</c>, emitting explicit quality telemetry (<c>ClockSkewAdjusted</c>) rather than
+/// silently rewriting timestamps or falsely quarantining sensors that are milliseconds ahead of NTP.
+/// </summary>
+internal static class ClockSkewNormalizer
+{
+    public static readonly TimeSpan DefaultMaxSensorClockSkew = TimeSpan.FromSeconds(5);
+
+    public static (DateTimeOffset ObservedTimeUtc, bool ClockSkewAdjusted, double? ClockSkewMs) ResolveObservedTime(
+        JsonElement root,
+        NativeArchiveEntry entry,
+        DateTimeOffset eventTimeUtc,
+        TimeSpan? maxSensorClockSkew = null)
+    {
+        var explicitObserved = JsonHelper.GetOptionalTimestampUtc(root, "observed_time");
+        if (explicitObserved.HasValue)
+            return (explicitObserved.Value, false, null);
+
+        var archivedUtc = entry.ArchivedAtUtc.ToUniversalTime();
+        var evUtc = eventTimeUtc.ToUniversalTime();
+        if (evUtc <= archivedUtc)
+            return (archivedUtc, false, null);
+
+        var ahead = evUtc - archivedUtc;
+        var allowance = maxSensorClockSkew ?? DefaultMaxSensorClockSkew;
+        if (ahead <= allowance)
+            return (evUtc, true, Math.Round(ahead.TotalMilliseconds, 3));
+
+        // Exceeds allowed skew bound: preserve archivedUtc so ContractValidator quarantines severe clock corruption.
+        return (archivedUtc, false, null);
+    }
+}
 
 internal static class AppProtocolNormalizer
 {

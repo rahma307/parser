@@ -116,12 +116,45 @@ public sealed class CanonicalNormalizationPipeline
                 $"Ambiguous adapter match for record '{entry.RawRecordRef}' (sensor product '{entry.SensorProduct}'): {string.Join(", ", ambiguousAdapters)}.");
         }
 
+        var archivedUtc = entry.ArchivedAtUtc.ToUniversalTime();
+        DateTimeOffset effectiveIngestUtc;
+        var ingestSkewAdjusted = false;
+        double ingestSkewMs = 0.0;
+
+        if (ingestTimeUtc.HasValue)
+        {
+            effectiveIngestUtc = ingestTimeUtc.Value.ToUniversalTime();
+        }
+        else
+        {
+            var wallUtc = DateTimeOffset.UtcNow;
+            if (wallUtc < archivedUtc && (archivedUtc - wallUtc) <= ClockSkewNormalizer.DefaultMaxSensorClockSkew)
+            {
+                effectiveIngestUtc = archivedUtc;
+                ingestSkewAdjusted = true;
+                ingestSkewMs = Math.Round((archivedUtc - wallUtc).TotalMilliseconds, 3);
+            }
+            else
+            {
+                effectiveIngestUtc = wallUtc;
+            }
+        }
+
         var canonical = adapter.Normalize(
-            entry, root, _producerId, _producerEpoch, _communityIdSeed, ingestTimeUtc ?? DateTimeOffset.UtcNow);
+            entry, root, _producerId, _producerEpoch, _communityIdSeed, effectiveIngestUtc);
+
+        var quality = ingestSkewAdjusted
+            ? canonical.Quality with
+            {
+                ClockSkewAdjusted = true,
+                ClockSkewMilliseconds = Math.Max(canonical.Quality.ClockSkewMilliseconds ?? 0.0, ingestSkewMs)
+            }
+            : canonical.Quality;
 
         canonical = canonical with
         {
-            Time = canonical.Time with { ArchivedTime = canonical.Time.ArchivedTime ?? entry.ArchivedAtUtc.ToUniversalTime() }
+            Time = canonical.Time with { ArchivedTime = canonical.Time.ArchivedTime ?? archivedUtc },
+            Quality = quality
         };
         canonical = MissingReasonNormalizer.ApplySchemaDefaults(canonical);
 
