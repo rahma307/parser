@@ -36,6 +36,12 @@ public interface IArchiveChainSigner
 {
     string AlgorithmId { get; }
 
+    /// <summary>
+    /// Whether pre-chain legacy records (<c>ChainHash == null</c>) and unsigned legacy anchor/journal files
+    /// are permitted during verification. Keyed signers MUST return <see langword="false"/> to prevent downgrade attacks.
+    /// </summary>
+    bool AllowUnchainedLegacyRecords => false;
+
     string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload);
 
     bool VerifyLinkTag(ReadOnlySpan<byte> canonicalPayload, string tag);
@@ -51,6 +57,8 @@ public sealed class Sha256ArchiveChainSigner : IArchiveChainSigner
     private Sha256ArchiveChainSigner() { }
 
     public string AlgorithmId => "sha256";
+
+    public bool AllowUnchainedLegacyRecords => true;
 
     public string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload)
     {
@@ -100,6 +108,8 @@ public sealed class HmacSha256ArchiveChainSigner : IArchiveChainSigner
     }
 
     public string AlgorithmId => "hmac-sha256";
+
+    public bool AllowUnchainedLegacyRecords => false;
 
     public string ComputeLinkTag(ReadOnlySpan<byte> canonicalPayload)
     {
@@ -302,6 +312,51 @@ internal static class ArchiveChainKeyValidation
 public static class ArchiveChain
 {
     public const string Genesis = "genesis";
+    public const string MetadataDomainVersion = "anids-meta-v1";
+    public const string AnchorDomainVersion = "anids-anchor-v1";
+    public const string PurgeJournalDomainVersion = "anids-purge-journal-v1";
+
+    public static byte[] BuildCanonicalMetadataPayloadBytes(string archiveStreamId, long currentPurgeGeneration) =>
+        BuildLengthPrefixedFrames(
+            MetadataDomainVersion,
+            archiveStreamId,
+            currentPurgeGeneration.ToString(CultureInfo.InvariantCulture));
+
+    public static byte[] BuildCanonicalAnchorPayloadBytes(
+        string archiveStreamId,
+        long purgeGeneration,
+        long sequence,
+        string chainHash,
+        long lastPurgedArchivedAtUtcTicks) =>
+        BuildLengthPrefixedFrames(
+            AnchorDomainVersion,
+            archiveStreamId,
+            purgeGeneration.ToString(CultureInfo.InvariantCulture),
+            sequence.ToString(CultureInfo.InvariantCulture),
+            chainHash,
+            lastPurgedArchivedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
+
+    public static byte[] BuildCanonicalPurgeJournalPayloadBytes(
+        string archiveStreamId,
+        long purgeGeneration,
+        long sequence,
+        string chainHash,
+        long lastPurgedArchivedAtUtcTicks) =>
+        BuildLengthPrefixedFrames(
+            PurgeJournalDomainVersion,
+            archiveStreamId,
+            purgeGeneration.ToString(CultureInfo.InvariantCulture),
+            sequence.ToString(CultureInfo.InvariantCulture),
+            chainHash,
+            lastPurgedArchivedAtUtcTicks.ToString(CultureInfo.InvariantCulture));
+
+    private static byte[] BuildLengthPrefixedFrames(params string[] fields)
+    {
+        var sb = new StringBuilder();
+        foreach (var f in fields)
+            sb.Append(f.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(f).Append('|');
+        return Encoding.UTF8.GetBytes(sb.ToString());
+    }
 
     public static byte[] BuildCanonicalPayloadBytes(NativeArchiveEntry e, string previous)
     {
@@ -348,14 +403,16 @@ public static class ArchiveChain
         IReadOnlyList<NativeArchiveEntry> entries,
         ChainPoint? anchor = null,
         ChainPoint? expectedHead = null,
-        IArchiveChainSigner? signer = null) =>
+        IArchiveChainSigner? signer = null,
+        bool? allowLegacyRecords = null) =>
         VerifyCore(
             entries,
             anchor,
             expectedHead,
             signer ?? Sha256ArchiveChainSigner.Instance,
             stopOnContentMismatch: true,
-            requireTerminalExpectedHead: false).ChainResult;
+            requireTerminalExpectedHead: false,
+            allowLegacyRecords: allowLegacyRecords).ChainResult;
 
     /// <summary>
     /// Verifies the archive chain, first-sequence invariant, and optional expected terminal head before replay,
@@ -365,14 +422,16 @@ public static class ArchiveChain
         IReadOnlyList<NativeArchiveEntry> entries,
         ChainPoint? anchor = null,
         ChainPoint? expectedHead = null,
-        IArchiveChainSigner? signer = null) =>
+        IArchiveChainSigner? signer = null,
+        bool? allowLegacyRecords = null) =>
         VerifyCore(
             entries,
             anchor,
             expectedHead,
             signer ?? Sha256ArchiveChainSigner.Instance,
             stopOnContentMismatch: false,
-            requireTerminalExpectedHead: true);
+            requireTerminalExpectedHead: true,
+            allowLegacyRecords: allowLegacyRecords);
 
     internal static long ResolveSequenceCeiling(IReadOnlyList<NativeArchiveEntry> entries)
     {
@@ -411,8 +470,10 @@ public static class ArchiveChain
         ChainPoint? expectedHead,
         IArchiveChainSigner signer,
         bool stopOnContentMismatch,
-        bool requireTerminalExpectedHead)
+        bool requireTerminalExpectedHead,
+        bool? allowLegacyRecords)
     {
+        var legacyAllowed = allowLegacyRecords ?? signer.AllowUnchainedLegacyRecords;
         var legacy = 0;
         long maxLegacyRefSeq = 0;
         var chained = new List<NativeArchiveEntry>();
@@ -436,6 +497,13 @@ public static class ArchiveChain
 
             if (!e.IsChained)
             {
+                if (!legacyAllowed)
+                {
+                    return Fail(
+                        e.RawRecordRef,
+                        $"unchained record is not permitted under chain signer '{signer.AlgorithmId}'");
+                }
+
                 if (anchor is not null || chained.Count > 0)
                 {
                     return Fail(

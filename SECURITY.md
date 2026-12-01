@@ -37,3 +37,7 @@ When bounded clock-skew normalization activates (`<= 5s` default), `ObservationQ
 - **OCSF 1.3.0:** `unmapped.anids_extension.clock_skew_adjusted` and `unmapped.anids_extension.clock_skew_ms`.
 - **Elastic ECS 8.11.0:** `anids.clock_skew_adjusted` and `anids.clock_skew_ms`.
 - **OpenTelemetry Logs 1.0.0:** `Attributes["anids.clock_skew_adjusted"]` and (when present) `Attributes["anids.clock_skew_ms"]`.
+
+### 2.5 Keyed Archive Sidecar Metadata (`.meta`) & Pre-v1.0 Compatibility (`SEC-01`, `SEC-02`)
+- Keyed archives (`HmacSha256ArchiveChainSigner`) enforce `AllowUnchainedLegacyRecords = false` and persist a domain-separated signed `.meta` sidecar (`anids-meta-v1`) binding `ArchiveStreamId` (a random 128-bit ID independent of filesystem path) and `CurrentPurgeGeneration` to `.anchor` (`anids-anchor-v1`) and `.purge-journal` (`anids-purge-journal-v1`).
+- **Pre-v1.0 Breaking Change Note:** Pre-hardening HMAC test archives written without a `.meta` sidecar or with unsigned `.anchor` files are intentionally rejected (`breaking-by-design` prior to v1.0 production release). Unkeyed `Sha256ArchiveChainSigner` retains legacy compatibility for pre-chain migration tests.
