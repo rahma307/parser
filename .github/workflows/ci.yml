@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies (locked mode)
+        run: dotnet restore AnidsCanonicalEvents.sln --locked-mode
+
+      - name: Build (Release, warnings as errors)
+        run: dotnet build AnidsCanonicalEvents.sln -c Release --no-restore -warnaserror
+
+      - name: Run tests (Release)
+        run: dotnet test AnidsCanonicalEvents.sln -c Release --no-build --verbosity normal
