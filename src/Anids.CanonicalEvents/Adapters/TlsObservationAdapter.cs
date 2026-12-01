@@ -93,7 +93,7 @@ public sealed class TlsObservationAdapter : ISensorAdapter
             proto = (JsonHelper.GetOptionalString(root, "proto") ?? "tcp").ToLowerInvariant();
             eventTime = JsonHelper.GetRequiredTimestampUtc(root, "ts");
             version = NormalizeTlsVersion(JsonHelper.GetOptionalString(root, "version"));
-            sni = JsonHelper.GetOptionalString(root, "server_name");
+            sni = HostnameNormalizer.Normalize(JsonHelper.GetOptionalString(root, "server_name"));
             alpn = ReadAlpn(root, "next_protocol") ?? ReadAlpn(root, "alpn");
             ja4 = JsonHelper.GetOptionalString(root, "ja4");
             cipher = JsonHelper.GetOptionalString(root, "cipher");
@@ -113,7 +113,7 @@ public sealed class TlsObservationAdapter : ISensorAdapter
             proto = (JsonHelper.GetOptionalString(root, "proto") ?? "tcp").ToLowerInvariant();
             eventTime = JsonHelper.GetRequiredTimestampUtc(root, "timestamp");
             version = NormalizeTlsVersion(JsonHelper.GetOptionalString(tlsEl, "version"));
-            sni = JsonHelper.GetOptionalString(tlsEl, "sni");
+            sni = HostnameNormalizer.Normalize(JsonHelper.GetOptionalString(tlsEl, "sni"));
             alpn = ReadAlpn(tlsEl, "alpn") ?? ReadAlpn(tlsEl, "server_alpn") ?? ReadAlpn(tlsEl, "client_alpn");
             ja4 = JsonHelper.GetOptionalString(tlsEl, "ja4");
             cipher = JsonHelper.GetOptionalString(tlsEl, "cipher");

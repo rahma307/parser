@@ -102,19 +102,21 @@ public static class ContractValidator
         }
 
         var acc = ev.Network.Accounting;
+        // L3Bytes >= L4PayloadBytes holds even under snaplen truncation (snaplen only reduces captured WireBytes).
+        if (acc.L3Bytes.HasValue && acc.L4PayloadBytes.HasValue && acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
+            throw new ContractValidationException($"Inconsistent byte accounting: l3_bytes ({acc.L3Bytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
+
         if (!ev.Quality.Truncated)
         {
             if (acc.WireBytes.HasValue && acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value)
                 throw new ContractValidationException($"Inconsistent byte accounting: wire_bytes ({acc.WireBytes.Value}) cannot be less than l3_bytes ({acc.L3Bytes.Value}).");
-
-            if (acc.L3Bytes.HasValue && acc.L4PayloadBytes.HasValue && acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
-                throw new ContractValidationException($"Inconsistent byte accounting: l3_bytes ({acc.L3Bytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
 
             if (acc.WireBytes.HasValue && acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)
                 throw new ContractValidationException($"Inconsistent byte accounting: wire_bytes ({acc.WireBytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
         }
 
         ValidatePayloadMatchesEventType(ev);
+        ValidateStringLengthBounds(ev);
 
         var snapshotSequence = ev.Payload is FlowSnapshotPayload fs ? (int?)fs.SnapshotSequence : null;
         var expectedEventId = CanonicalEvent.BuildRetrySafeEventId(
@@ -172,5 +174,47 @@ public static class ContractValidator
 
         if (ev.Payload is FlowSummaryPayload summary && (summary.Stage == FlowStage.final) != summary.IsFinal)
             throw new ContractValidationException($"FlowSummaryPayload stage '{summary.Stage}' is inconsistent with is_final={summary.IsFinal}.");
+    }
+
+    private static void ValidateStringLengthBounds(CanonicalEvent ev)
+    {
+        EnsureMaxLength(ev.Identity.SourceRecordId, 512, "source_record_id");
+        EnsureMaxLength(ev.Correlation.NativeFlowId, 512, "native_flow_id");
+
+        switch (ev.Payload)
+        {
+            case DnsTransactionPayload dns:
+                EnsureMaxLength(dns.QueryName, 255, "query_name");
+                break;
+
+            case TlsObservationPayload tls:
+                EnsureMaxLength(tls.Sni, 255, "sni");
+                EnsureMaxLength(tls.Alpn, 512, "alpn");
+                EnsureMaxLength(tls.Ja4, 128, "ja4");
+                break;
+
+            case FlowSnapshotPayload snap:
+                EnsureMaxLength(snap.Sni, 255, "sni");
+                EnsureMaxLength(snap.Alpn, 512, "alpn");
+                EnsureMaxLength(snap.Ja4, 128, "ja4");
+                break;
+
+            case SignatureAlertPayload alert:
+                EnsureMaxLength(alert.Signature, 1024, "signature");
+                EnsureMaxLength(alert.Category, 1024, "category");
+                break;
+
+            case EndpointSocketPayload ep:
+                EnsureMaxLength(ep.ProcessName, 1024, "process_name");
+                EnsureMaxLength(ep.UserName, 1024, "user_name");
+                EnsureMaxLength(ep.ProcessPath, 4096, "process_path");
+                break;
+        }
+    }
+
+    private static void EnsureMaxLength(string? value, int maxLength, string fieldName)
+    {
+        if (value is not null && value.Length > maxLength)
+            throw new ContractValidationException($"Field '{fieldName}' exceeds maximum allowed length of {maxLength} characters (actual: {value.Length}).");
     }
 }

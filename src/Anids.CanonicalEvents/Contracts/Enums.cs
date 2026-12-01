@@ -31,6 +31,7 @@ public enum MissingReason
     not_observed,
     source_omitted,
     inconsistent_source,
+    inconsistent_source_no_capture_loss,
     encrypted_or_hidden,
     truncated,
     parser_error,

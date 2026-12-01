@@ -145,6 +145,36 @@ internal static class ClockSkewNormalizer
     }
 }
 
+/// <summary>
+/// Canonicalizes DNS query names and TLS SNI hostnames per RFC 4343 (ASCII case-insensitivity)
+/// and RFC 6066 (no trailing root dot), while preserving an explicit DNS root query (".").
+/// </summary>
+public static class HostnameNormalizer
+{
+    public static string? Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        var trimmed = raw.Trim();
+        if (trimmed == ".")
+            return ".";
+
+        var withoutTrailingDots = trimmed.TrimEnd('.');
+        if (withoutTrailingDots.Length == 0)
+            return ".";
+
+        var chars = withoutTrailingDots.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            if (chars[i] is >= 'A' and <= 'Z')
+                chars[i] = (char)(chars[i] + ('a' - 'A'));
+        }
+
+        return new string(chars);
+    }
+}
+
 internal static class AppProtocolNormalizer
 {
     public static string? Normalize(string? raw)
@@ -167,25 +197,34 @@ internal static class MissingReasonNormalizer
     {
         var reasons = new Dictionary<string, MissingReason>(ev.Quality.MissingReasons, StringComparer.Ordinal);
         var acc = ev.Network.Accounting;
+        var captureDegraded = ev.Quality.CaptureDegraded;
 
-        // Option B (Finding 3): For non-truncated captures, degrade inconsistent layer byte counts to null
-        // with MissingReason.inconsistent_source so unreliable numbers never leak into exporters or features.
-        if (!ev.Quality.Truncated)
+        // WireBytes < L3/L4 is only possible on non-truncated captures when source wire accounting is inconsistent.
+        if (!ev.Quality.Truncated &&
+            acc.WireBytes.HasValue &&
+            ((acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value) ||
+             (acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)))
         {
-            if (acc.WireBytes.HasValue &&
-                ((acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value) ||
-                 (acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)))
-            {
-                acc = acc with { WireBytes = null };
-                reasons["wire_bytes"] = MissingReason.inconsistent_source;
-            }
+            acc = acc with { WireBytes = null };
+            reasons["wire_bytes"] = MissingReason.inconsistent_source;
+        }
 
-            if (acc.L3Bytes.HasValue &&
-                acc.L4PayloadBytes.HasValue &&
-                acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
+        // NET-01: When L3Bytes < L4PayloadBytes (even on truncated captures), L3Bytes reflects observed IP wire length
+        // whereas L4PayloadBytes can be inflated by TCP sequence gaps (missed_bytes > 0) or checksum offload anomalies.
+        // Preserve L3Bytes, nullify L4PayloadBytes, and distinguish missed_bytes > 0 vs missed_bytes == 0/null.
+        if (acc.L3Bytes.HasValue &&
+            acc.L4PayloadBytes.HasValue &&
+            acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
+        {
+            acc = acc with { L4PayloadBytes = null };
+            if (ev.Quality.MissedBytes > 0)
             {
-                acc = acc with { L3Bytes = null };
-                reasons["l3_bytes"] = MissingReason.inconsistent_source;
+                reasons["l4_payload_bytes"] = MissingReason.inconsistent_source;
+                captureDegraded = true;
+            }
+            else
+            {
+                reasons["l4_payload_bytes"] = MissingReason.inconsistent_source_no_capture_loss;
             }
         }
 
@@ -223,7 +262,7 @@ internal static class MissingReasonNormalizer
         return ev with
         {
             Network = ev.Network with { Accounting = acc },
-            Quality = ev.Quality with { MissingReasons = reasons }
+            Quality = ev.Quality with { CaptureDegraded = captureDegraded, MissingReasons = reasons }
         };
     }
 

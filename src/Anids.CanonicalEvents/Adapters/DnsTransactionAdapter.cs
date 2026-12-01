@@ -93,7 +93,7 @@ public sealed class DnsTransactionAdapter : ISensorAdapter
             dstPort = JsonHelper.GetOptionalInt(root, "id.resp_p");
             proto = (JsonHelper.GetOptionalString(root, "proto") ?? "udp").ToLowerInvariant();
             eventTime = JsonHelper.GetRequiredTimestampUtc(root, "ts");
-            qName = JsonHelper.GetOptionalString(root, "query");
+            qName = HostnameNormalizer.Normalize(JsonHelper.GetOptionalString(root, "query"));
             qType = JsonHelper.GetOptionalString(root, "qtype_name");
             rcode = JsonHelper.GetOptionalString(root, "rcode_name");
             txId = JsonHelper.GetOptionalInt(root, "trans_id");
@@ -132,6 +132,7 @@ public sealed class DnsTransactionAdapter : ISensorAdapter
 
             (var dnsKind, direction, initiatorKnown) = ClassifySuricataDnsType(JsonHelper.GetOptionalString(dnsEl, "type"));
             (qName, qType) = ReadSuricataQueryInfo(dnsEl);
+            qName = HostnameNormalizer.Normalize(qName);
             rcode = JsonHelper.GetOptionalString(dnsEl, "rcode");
             txId = JsonHelper.GetOptionalInt(dnsEl, "id");
             var suricataTxId = JsonHelper.GetOptionalLong(dnsEl, "tx_id");
@@ -241,7 +242,7 @@ public sealed class DnsTransactionAdapter : ISensorAdapter
                     if (string.IsNullOrWhiteSpace(data))
                         continue;
 
-                    var rName = JsonHelper.GetOptionalString(item, "rrname");
+                    var rName = HostnameNormalizer.Normalize(JsonHelper.GetOptionalString(item, "rrname"));
                     var rType = JsonHelper.GetOptionalString(item, "rrtype");
                     var ttl = JsonHelper.GetOptionalLong(item, "ttl");
                     answers.Add(data);
