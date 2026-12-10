@@ -60,6 +60,10 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
 
         long? totalPkts = null;
         long? totalWireBytes = null;
+        long? pktsToServer = null;
+        long? pktsToClient = null;
+        long? bytesToServer = null;
+        long? bytesToClient = null;
         double? ageSeconds = null;
         DateTimeOffset? rawFlowStart = null;
         DateTimeOffset? rawFlowEnd = null;
@@ -70,14 +74,14 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             if (flowEl.ValueKind != JsonValueKind.Object)
                 throw new FormatException("Suricata flow property 'flow' must be a JSON object.");
 
-            var pktsToServer = JsonHelper.GetOptionalLong(flowEl, "pkts_toserver");
-            var pktsToClient = JsonHelper.GetOptionalLong(flowEl, "pkts_toclient");
+            pktsToServer = JsonHelper.GetOptionalLong(flowEl, "pkts_toserver");
+            pktsToClient = JsonHelper.GetOptionalLong(flowEl, "pkts_toclient");
             if (pktsToServer.HasValue && pktsToClient.HasValue)
                 totalPkts = pktsToServer.Value + pktsToClient.Value;
 
             // Suricata src/flow.c accumulates GET_PKT_LEN(p) (full captured frame including L2 header) -> WireBytes.
-            var bytesToServer = JsonHelper.GetOptionalLong(flowEl, "bytes_toserver");
-            var bytesToClient = JsonHelper.GetOptionalLong(flowEl, "bytes_toclient");
+            bytesToServer = JsonHelper.GetOptionalLong(flowEl, "bytes_toserver");
+            bytesToClient = JsonHelper.GetOptionalLong(flowEl, "bytes_toclient");
             if (bytesToServer.HasValue && bytesToClient.HasValue)
                 totalWireBytes = bytesToServer.Value + bytesToClient.Value;
 
@@ -167,7 +171,19 @@ public sealed class SuricataEveFlowAdapter : ISensorAdapter
             source,
             new EventTimestamps(eventTime, observedTime, ingestTimeUtc.ToUniversalTime()),
             new CorrelationMetadata(flowId, CommunityIdCalculator.Compute(srcIp, srcPort, dstIp, dstPort, proto, communityIdSeed), communityIdSeed, entry.ObservationPoint),
-            new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(totalPkts, null, null, totalWireBytes)),
+            new NetworkContext(proto, srcIp, srcPort, dstIp, dstPort, Direction.initiator_to_responder, true, new NetworkAccounting(
+                Packets: totalPkts,
+                L3Bytes: null,
+                L4PayloadBytes: null,
+                WireBytes: totalWireBytes,
+                OrigPackets: pktsToServer,
+                RespPackets: pktsToClient,
+                OrigL3Bytes: null,
+                RespL3Bytes: null,
+                OrigL4PayloadBytes: null,
+                RespL4PayloadBytes: null,
+                OrigWireBytes: bytesToServer,
+                RespWireBytes: bytesToClient)),
             new FlowSummaryPayload(FlowStage.final, durationSeconds, flowState, null, true, AppProtocolNormalizer.Normalize(JsonHelper.GetOptionalString(root, "app_proto")), flowStartTime, flowEndTime),
             new ObservationQuality(false, false, null, null, missingReasons, skewAdjusted, skewMs),
             entry.RawRecordRef,

@@ -92,19 +92,33 @@ public static class ContractValidator
         if (!ev.Network.InitiatorKnown && ev.Network.Direction != Direction.unknown)
             throw new ContractValidationException("direction must be 'unknown' when initiator_known is false.");
 
-        if (ev.Network.Accounting.Packets < 0 ||
-            ev.Network.Accounting.L3Bytes < 0 ||
-            ev.Network.Accounting.L4PayloadBytes < 0 ||
-            ev.Network.Accounting.WireBytes < 0 ||
+        var acc = ev.Network.Accounting;
+        if (acc.Packets < 0 ||
+            acc.L3Bytes < 0 ||
+            acc.L4PayloadBytes < 0 ||
+            acc.WireBytes < 0 ||
+            acc.OrigPackets < 0 ||
+            acc.RespPackets < 0 ||
+            acc.OrigL3Bytes < 0 ||
+            acc.RespL3Bytes < 0 ||
+            acc.OrigL4PayloadBytes < 0 ||
+            acc.RespL4PayloadBytes < 0 ||
+            acc.OrigWireBytes < 0 ||
+            acc.RespWireBytes < 0 ||
             ev.Quality.MissedBytes < 0)
         {
             throw new ContractValidationException("Network accounting and quality counters cannot be negative.");
         }
 
-        var acc = ev.Network.Accounting;
         // L3Bytes >= L4PayloadBytes holds even under snaplen truncation (snaplen only reduces captured WireBytes).
         if (acc.L3Bytes.HasValue && acc.L4PayloadBytes.HasValue && acc.L3Bytes.Value < acc.L4PayloadBytes.Value)
             throw new ContractValidationException($"Inconsistent byte accounting: l3_bytes ({acc.L3Bytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
+
+        if (acc.OrigL3Bytes.HasValue && acc.OrigL4PayloadBytes.HasValue && acc.OrigL3Bytes.Value < acc.OrigL4PayloadBytes.Value)
+            throw new ContractValidationException($"Inconsistent byte accounting: orig_l3_bytes ({acc.OrigL3Bytes.Value}) cannot be less than orig_l4_payload_bytes ({acc.OrigL4PayloadBytes.Value}).");
+
+        if (acc.RespL3Bytes.HasValue && acc.RespL4PayloadBytes.HasValue && acc.RespL3Bytes.Value < acc.RespL4PayloadBytes.Value)
+            throw new ContractValidationException($"Inconsistent byte accounting: resp_l3_bytes ({acc.RespL3Bytes.Value}) cannot be less than resp_l4_payload_bytes ({acc.RespL4PayloadBytes.Value}).");
 
         if (!ev.Quality.Truncated)
         {
@@ -113,6 +127,18 @@ public static class ContractValidator
 
             if (acc.WireBytes.HasValue && acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)
                 throw new ContractValidationException($"Inconsistent byte accounting: wire_bytes ({acc.WireBytes.Value}) cannot be less than l4_payload_bytes ({acc.L4PayloadBytes.Value}).");
+
+            if (acc.OrigWireBytes.HasValue && acc.OrigL3Bytes.HasValue && acc.OrigWireBytes.Value < acc.OrigL3Bytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: orig_wire_bytes ({acc.OrigWireBytes.Value}) cannot be less than orig_l3_bytes ({acc.OrigL3Bytes.Value}).");
+
+            if (acc.OrigWireBytes.HasValue && acc.OrigL4PayloadBytes.HasValue && acc.OrigWireBytes.Value < acc.OrigL4PayloadBytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: orig_wire_bytes ({acc.OrigWireBytes.Value}) cannot be less than orig_l4_payload_bytes ({acc.OrigL4PayloadBytes.Value}).");
+
+            if (acc.RespWireBytes.HasValue && acc.RespL3Bytes.HasValue && acc.RespWireBytes.Value < acc.RespL3Bytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: resp_wire_bytes ({acc.RespWireBytes.Value}) cannot be less than resp_l3_bytes ({acc.RespL3Bytes.Value}).");
+
+            if (acc.RespWireBytes.HasValue && acc.RespL4PayloadBytes.HasValue && acc.RespWireBytes.Value < acc.RespL4PayloadBytes.Value)
+                throw new ContractValidationException($"Inconsistent byte accounting: resp_wire_bytes ({acc.RespWireBytes.Value}) cannot be less than resp_l4_payload_bytes ({acc.RespL4PayloadBytes.Value}).");
         }
 
         ValidatePayloadMatchesEventType(ev);
