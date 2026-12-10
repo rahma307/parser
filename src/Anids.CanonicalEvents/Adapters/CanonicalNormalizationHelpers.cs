@@ -200,13 +200,31 @@ internal static class MissingReasonNormalizer
         var captureDegraded = ev.Quality.CaptureDegraded;
 
         // WireBytes < L3/L4 is only possible on non-truncated captures when source wire accounting is inconsistent.
-        if (!ev.Quality.Truncated &&
-            acc.WireBytes.HasValue &&
-            ((acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value) ||
-             (acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)))
+        if (!ev.Quality.Truncated)
         {
-            acc = acc with { WireBytes = null };
-            reasons["wire_bytes"] = MissingReason.inconsistent_source;
+            if (acc.WireBytes.HasValue &&
+                ((acc.L3Bytes.HasValue && acc.WireBytes.Value < acc.L3Bytes.Value) ||
+                 (acc.L4PayloadBytes.HasValue && acc.WireBytes.Value < acc.L4PayloadBytes.Value)))
+            {
+                acc = acc with { WireBytes = null };
+                reasons["wire_bytes"] = MissingReason.inconsistent_source;
+            }
+
+            if (acc.OrigWireBytes.HasValue &&
+                ((acc.OrigL3Bytes.HasValue && acc.OrigWireBytes.Value < acc.OrigL3Bytes.Value) ||
+                 (acc.OrigL4PayloadBytes.HasValue && acc.OrigWireBytes.Value < acc.OrigL4PayloadBytes.Value)))
+            {
+                acc = acc with { OrigWireBytes = null };
+                reasons["orig_wire_bytes"] = MissingReason.inconsistent_source;
+            }
+
+            if (acc.RespWireBytes.HasValue &&
+                ((acc.RespL3Bytes.HasValue && acc.RespWireBytes.Value < acc.RespL3Bytes.Value) ||
+                 (acc.RespL4PayloadBytes.HasValue && acc.RespWireBytes.Value < acc.RespL4PayloadBytes.Value)))
+            {
+                acc = acc with { RespWireBytes = null };
+                reasons["resp_wire_bytes"] = MissingReason.inconsistent_source;
+            }
         }
 
         // NET-01: When L3Bytes < L4PayloadBytes (even on truncated captures), L3Bytes reflects observed IP wire length
@@ -228,6 +246,38 @@ internal static class MissingReasonNormalizer
             }
         }
 
+        if (acc.OrigL3Bytes.HasValue &&
+            acc.OrigL4PayloadBytes.HasValue &&
+            acc.OrigL3Bytes.Value < acc.OrigL4PayloadBytes.Value)
+        {
+            acc = acc with { OrigL4PayloadBytes = null };
+            if (ev.Quality.MissedBytes > 0)
+            {
+                reasons["orig_l4_payload_bytes"] = MissingReason.inconsistent_source;
+                captureDegraded = true;
+            }
+            else
+            {
+                reasons["orig_l4_payload_bytes"] = MissingReason.inconsistent_source_no_capture_loss;
+            }
+        }
+
+        if (acc.RespL3Bytes.HasValue &&
+            acc.RespL4PayloadBytes.HasValue &&
+            acc.RespL3Bytes.Value < acc.RespL4PayloadBytes.Value)
+        {
+            acc = acc with { RespL4PayloadBytes = null };
+            if (ev.Quality.MissedBytes > 0)
+            {
+                reasons["resp_l4_payload_bytes"] = MissingReason.inconsistent_source;
+                captureDegraded = true;
+            }
+            else
+            {
+                reasons["resp_l4_payload_bytes"] = MissingReason.inconsistent_source_no_capture_loss;
+            }
+        }
+
         var defaultAccountingReason = ev.EventType is EventType.flow_summary or EventType.flow_snapshot
             ? MissingReason.not_observed
             : MissingReason.not_applicable;
@@ -236,6 +286,14 @@ internal static class MissingReasonNormalizer
         EnsureAccountingReason(reasons, "l3_bytes", acc.L3Bytes.HasValue, defaultAccountingReason);
         EnsureAccountingReason(reasons, "l4_payload_bytes", acc.L4PayloadBytes.HasValue, defaultAccountingReason);
         EnsureAccountingReason(reasons, "wire_bytes", acc.WireBytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "orig_packets", acc.OrigPackets.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "resp_packets", acc.RespPackets.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "orig_l3_bytes", acc.OrigL3Bytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "resp_l3_bytes", acc.RespL3Bytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "orig_l4_payload_bytes", acc.OrigL4PayloadBytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "resp_l4_payload_bytes", acc.RespL4PayloadBytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "orig_wire_bytes", acc.OrigWireBytes.HasValue, defaultAccountingReason);
+        EnsureAccountingReason(reasons, "resp_wire_bytes", acc.RespWireBytes.HasValue, defaultAccountingReason);
 
         switch (ev.Payload)
         {

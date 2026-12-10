@@ -43,7 +43,15 @@ public sealed record NetworkAccounting(
     long? Packets,
     long? L3Bytes,
     long? L4PayloadBytes,
-    long? WireBytes
+    long? WireBytes,
+    long? OrigPackets = null,
+    long? RespPackets = null,
+    long? OrigL3Bytes = null,
+    long? RespL3Bytes = null,
+    long? OrigL4PayloadBytes = null,
+    long? RespL4PayloadBytes = null,
+    long? OrigWireBytes = null,
+    long? RespWireBytes = null
 );
 
 public sealed record NetworkContext(
